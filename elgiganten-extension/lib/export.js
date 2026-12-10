@@ -124,7 +124,7 @@
   function tidy(p) {
     const EG = globalThis.EG;
     if (!EG || !EG.cleanImages) return p;
-    return Object.assign({}, p, { images: EG.cleanImages(p.images, p.id), description: EG.tidyLines(p.description) });
+    return Object.assign({}, p, { images: EG.cleanImages(p.images, p.id), description: EG.tidyLines(p.description), price: p.price != null && p.price < 5 ? null : p.price });
   }
 
   function buildRows(products, settings) {
