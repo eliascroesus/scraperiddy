@@ -531,14 +531,31 @@ function colLetter(i) {
   return s;
 }
 let lastPreviewCount = 0;
+let lastPreviewMode = '';
 async function renderPreview() {
   const products = allProducts();
-  const H = EGExport.HEADERS;
-  const rows = EGExport.buildRows(products, settings);
-  const removed = products.length - rows.length;
+  const mode = $('pvMode').value;
+  const unique = EGExport.dedupe(products).length;
+  const removed = products.length - unique;
+  let H, rows, what;
+  if (mode === 'phoenix') {
+    H = EGExport.HEADERS;
+    rows = EGExport.buildRows(products, settings);
+    what = 'same names and order as Phoenix_nya_produkter.xlsx';
+  } else if (mode === 'inventory') {
+    H = EGExport.INVENTORY_HEADERS;
+    rows = EGExport.buildInventoryRows(products, settings);
+    what = "Shopify's inventory template, word for word";
+  } else {
+    H = EGExport.SHOPIFY_HEADERS;
+    rows = EGExport.buildShopifyRows(products, settings);
+    what = "Shopify's product import names and order";
+  }
+  if (lastPreviewMode !== mode) lastPreviewCount = 0;
+  lastPreviewMode = mode;
   $('pvInfo').textContent =
-    `${rows.length} product rows will be exported · ${removed} duplicate(s) with the same EAN removed · ` +
-    `${H.length} columns, same names and order as Phoenix_nya_produkter.xlsx`;
+    `${unique} products (${rows.length} rows) · ${removed} duplicate(s) with the same EAN removed · ` +
+    `${H.length} columns, ${what}`;
   const hide = $('pvHideEmpty').checked;
   const cols = H.map((h, i) => i).filter((i) => !hide || rows.some((r) => r[i] !== '' && r[i] != null));
 
@@ -602,7 +619,7 @@ function download(blob, name) {
 }
 
 // ---------------- settings ----------------
-const FIELDS = ['markup', 'roundTo9', 'skuPrefix', 'bodyHtml', 'mode', 'delayMs', 'rescrape', 'autoCapture'];
+const FIELDS = ['markup', 'roundTo9', 'skuPrefix', 'bodyHtml', 'status', 'stockQty', 'location', 'mode', 'delayMs', 'rescrape', 'autoCapture'];
 function showSettings() {
   for (const f of FIELDS) {
     const el = $(f);
@@ -615,7 +632,7 @@ async function saveSettings() {
     const el = $(f);
     if (el.type === 'checkbox') settings[f] = el.checked;
     else if (el.type === 'number') settings[f] = Number(el.value) || EGExport.DEFAULT_SETTINGS[f];
-    else settings[f] = el.value;
+    else settings[f] = el.value.trim();
   }
   settings.delayMs = Math.max(300, settings.delayMs);
   await EGStore.setSettings(settings);
@@ -637,6 +654,7 @@ async function init() {
   showSettings();
   FIELDS.forEach((f) => $(f).addEventListener('change', () => saveSettings().then(renderTableSoon)));
   $('pvHideEmpty').addEventListener('change', renderPreview);
+  $('pvMode').addEventListener('change', renderPreview);
 
   $('add').onclick = async () => {
     await addUrls($('urls').value);
@@ -687,15 +705,24 @@ async function init() {
     download(EGExport.toXlsxBlob(products, settings), `Elgiganten_produkter_${EGExport.stamp()}.xlsx`);
     log(`Exported ${EGExport.dedupe(products).length} products to Excel.`);
   };
+  const downloadParts = (parts, base) => {
+    const st = EGExport.stamp();
+    parts.forEach((b, i) => setTimeout(() => download(b, `${base}_${st}${parts.length > 1 ? `_del${i + 1}av${parts.length}` : ''}.csv`), i * 800));
+    if (parts.length > 1) log(`Split into ${parts.length} files (Shopify's limit is 15 MB per file). Import them one after another.`);
+  };
   $('csv').onclick = async () => {
     const products = allProducts();
     if (!products.length) return alert('No products saved yet.');
-    // Shopify only accepts CSV files up to 15 MB, so big exports are split into parts.
-    const parts = EGExport.toCsvBlobs(products, settings);
-    const st = EGExport.stamp();
-    parts.forEach((b, i) => setTimeout(() => download(b, `Elgiganten_produkter_${st}${parts.length > 1 ? `_del${i + 1}av${parts.length}` : ''}.csv`), i * 800));
-    if (parts.length > 1) log(`CSV split into ${parts.length} files (Shopify's limit is 15 MB per file). Import them one after another.`);
-    log(`Exported ${EGExport.dedupe(products).length} products to CSV.`);
+    downloadParts(EGExport.toShopifyProductCsvBlobs(products, settings), 'Shopify_produkter_Elgiganten');
+    log(`Exported ${EGExport.dedupe(products).length} products as a Shopify product import file.`);
+  };
+  $('inv').onclick = async () => {
+    const products = allProducts();
+    if (!products.length) return alert('No products saved yet.');
+    if (!(parseInt(settings.stockQty, 10) >= 0)) return alert('First fill in "Stock quantity for in-stock products" in Settings (for example 10).');
+    if (!settings.location) return alert('First fill in "Shopify location name" in Settings, spelled exactly as in Shopify (Settings → Locations).');
+    downloadParts(EGExport.toInventoryCsvBlobs(products, settings), 'Shopify_lager_Elgiganten');
+    log(`Exported stock for ${EGExport.dedupe(products).length} products as a Shopify inventory file.`);
   };
   $('search').addEventListener('input', renderTableSoon);
 

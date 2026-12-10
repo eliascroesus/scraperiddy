@@ -27,7 +27,24 @@ sheet with **exactly the same 66 columns** as `Phoenix_nya_produkter.xlsx`.
 - **Many categories at once:** open the dashboard and paste the links, one per line → **Add to queue** → **Start**.
 - **One product:** open the product page → extension icon → **Save this product**.
 - **While browsing:** tick **Auto-save every product page I open**.
-- **Export:** dashboard → **Download Excel** (or **CSV for Shopify**).
+- **Export:** dashboard → section 3. There are three downloads:
+  - **Shopify PRODUCT import file (.csv)** → in Shopify go to **Products → Import**.
+    (Not the Inventory page — that importer only accepts stock numbers and gives the
+    "Column Headers … are misspelled or do not exist" error for a product file.)
+  - **Shopify INVENTORY file (.csv)** → optional, after the products exist:
+    **Products → Inventory → Import**. Columns are Shopify's inventory template word for
+    word. Fill in *Stock quantity* and *Shopify location name* in Settings first.
+  - **Excel — exact Phoenix layout** → the 66 Phoenix columns, for your records.
+
+### Why the Shopify product file differs from the Phoenix file
+
+The Phoenix file is a Shopify export that was edited by hand, and those edits are
+what Shopify rejects: headers are case-sensitive (`Variant price` must be
+`Variant Price`, `Variant Inventory QTY` must be `Variant Inventory Qty`), pictures
+go in one `Image Src` column with an extra row per extra picture (not `Image 1–5`),
+`Beskrivningar` isn't a Shopify column (the description goes in `Body (HTML)`), two
+columns had no name, and `Variant Compare At Price` must be a price, not TRUE.
+The Shopify file keeps everything else in the same order with the same names.
 
 You can close Chrome at any time; saved products and the waiting queue are kept.
 Press **Start** again to continue where it stopped.

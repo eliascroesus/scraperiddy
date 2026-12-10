@@ -87,10 +87,12 @@
 
   <section class="card">
     <h2>3 · Export</h2>
-    <p class="hint" style="margin-top:0">Same 66 columns, same order and same filling rules as the Phoenix file. Duplicates (same article number or same EAN) are removed automatically.</p>
-    <button class="primary" id="xlsx">Download Excel (.xlsx)</button>
-    <button id="csv">Download CSV for Shopify</button>
-    <br>
+    <button class="primary" id="csv">Download Shopify PRODUCT import file (.csv)</button>
+    <p class="hint" style="margin:4px 0 10px">In Shopify: <b>Products → Import</b> (the "Import" button on the Products page, <u>not</u> the Inventory page). Big stores are split into several files under Shopify's 15 MB limit.</p>
+    <button id="inv">Download Shopify INVENTORY file (.csv)</button>
+    <p class="hint" style="margin:4px 0 10px">Optional, only after the products are imported. In Shopify: <b>Products → Inventory → Import</b>. Needs "Stock quantity" and "Shopify location" in Settings.</p>
+    <button id="xlsx">Download Excel — exact Phoenix layout</button>
+    <p class="hint" style="margin:4px 0 10px">The same 66 columns as Phoenix_nya_produkter.xlsx, for your own records. Shopify can't import this layout directly.</p>
     <button class="danger" id="clearAll">Delete all saved products…</button>
   </section>
 
@@ -100,6 +102,10 @@
     <div class="row"><label>Round selling price up to end in 9</label><input type="checkbox" id="roundTo9"></div>
     <div class="row"><label>SKU prefix (optional, e.g. EG-)</label><input type="text" id="skuPrefix"></div>
     <div class="row"><label>Also fill "Body (HTML)" with description + specs</label><input type="checkbox" id="bodyHtml"></div>
+    <div class="row"><label>Shopify product status</label>
+      <select id="status"><option value="active">Active (visible in the shop)</option><option value="draft">Draft (hidden until you publish)</option></select></div>
+    <div class="row"><label>Stock quantity for in-stock products (empty = don't track stock)</label><input type="text" id="stockQty" placeholder="e.g. 10"></div>
+    <div class="row"><label>Shopify location name (for the inventory file)</label><input type="text" id="location" placeholder="exactly as in Shopify" style="width:200px"></div>
     <div class="row"><label>Scraping method</label>
       <select id="mode">
         <option value="auto">Auto (recommended)</option>
@@ -113,12 +119,19 @@
 
   <section class="card wide">
     <h2>Spreadsheet preview — exactly what the export will contain</h2>
+    <div class="row">
+      <label style="min-width:0">Show: <select id="pvMode" style="width:auto">
+        <option value="shopify">Shopify product import file (.csv)</option>
+        <option value="phoenix">Excel — exact Phoenix layout</option>
+        <option value="inventory">Shopify inventory file (.csv)</option>
+      </select></label>
+    </div>
     <div class="row" style="justify-content:space-between">
       <span class="hint" id="pvInfo"></span>
       <label style="min-width:0"><input type="checkbox" id="pvHideEmpty"> Hide columns that are empty in every row</label>
     </div>
     <div class="sheet" id="pvWrap"><table><thead id="pvHead"></thead><tbody id="pvBody"></tbody></table></div>
-    <p class="hint">Updates live while scraping. Newest rows are at the bottom and highlighted green. Showing up to the last 300 rows; the download contains all of them.</p>
+    <p class="hint">Updates live while scraping. In the Shopify file each extra picture is its own row under the product — that is how Shopify wants it. Newest rows are at the bottom and highlighted green. Showing up to the last 300 rows; the download contains all of them.</p>
   </section>
 
   <section class="card wide">

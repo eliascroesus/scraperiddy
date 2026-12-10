@@ -33,7 +33,50 @@
     delayMs: 1200,
     rescrape: false,
     autoCapture: false,
+    status: 'active', // Shopify product status: active | draft
+    stockQty: '', // empty = don't track stock in Shopify; a number = stock for in-stock products
+    location: '', // Shopify location name, needed for the inventory CSV
   };
+
+  /*
+   * SHOPIFY PRODUCT IMPORT (Products -> Import).
+   * The Phoenix file is a Shopify product export that was edited by hand, and
+   * those edits are exactly what Shopify rejects: "Variant price" must be
+   * "Variant Price" (headers are case-sensitive), "Variant Inventory QTY" must
+   * be "Variant Inventory Qty", "Image 1-5" must be one "Image Src" column with
+   * extra rows for extra pictures, "Beskrivningar" is not a Shopify column (the
+   * description belongs in "Body (HTML)"), two columns had no name, and
+   * "Variant Compare At Price" must be a price, not TRUE.
+   * Below is the same layout put back to Shopify's own export order and names.
+   */
+  const SHOPIFY_HEADERS = [
+    'Handle', 'Title', 'Body (HTML)', 'Vendor', 'Product Category', 'Type', 'Tags', 'Published',
+    'Option1 Name', 'Option1 Value', 'Option1 Linked To', 'Option2 Name', 'Option2 Value', 'Option2 Linked To',
+    'Option3 Name', 'Option3 Value', 'Option3 Linked To', 'Variant SKU', 'Variant Grams', 'Variant Inventory Tracker',
+    'Variant Inventory Qty', 'Variant Inventory Policy', 'Variant Fulfillment Service', 'Variant Price',
+    'Variant Compare At Price', 'Variant Requires Shipping', 'Variant Taxable', 'Variant Barcode',
+    'Image Src', 'Image Position', 'Image Alt Text', 'Gift Card', 'SEO Title', 'SEO Description',
+    'Google Shopping / Google Product Category', 'Google Shopping / Gender', 'Google Shopping / Age Group',
+    'Google Shopping / MPN', 'Google Shopping / Condition', 'Google Shopping / Custom Product',
+    'Google Shopping / Custom Label 0', 'Google Shopping / Custom Label 1', 'Google Shopping / Custom Label 2',
+    'Google Shopping / Custom Label 3', 'Google Shopping / Custom Label 4',
+    'Åldersgrupp (product.metafields.shopify.age-group)',
+    'Färg (product.metafields.shopify.color-pattern)',
+    'Kompletterande produkter (product.metafields.shopify--discovery--product_recommendation.complementary_products)',
+    'Relaterade produkter (product.metafields.shopify--discovery--product_recommendation.related_products)',
+    'Inställningar för relaterade produkter (product.metafields.shopify--discovery--product_recommendation.related_products_display)',
+    'Optimerad produktsökning (product.metafields.shopify--discovery--product_search_boost.queries)',
+    'Variant Image', 'Variant Weight Unit', 'Variant Tax Code', 'Cost per item',
+    'Included / Sweden', 'Price / Sweden', 'Compare At Price / Sweden', 'Status',
+  ];
+
+  // SHOPIFY INVENTORY IMPORT (Products -> Inventory -> Import) — Shopify's own template, word for word.
+  const INVENTORY_HEADERS = [
+    'Handle', 'Title', 'Option1 Name', 'Option1 Value', 'Option2 Name', 'Option2 Value', 'Option3 Name', 'Option3 Value',
+    'SKU', 'HS Code', 'COO', 'Location', 'Bin name', 'Incoming (not editable)', 'Unavailable (not editable)',
+    'Committed (not editable)', 'Available (not editable)', 'On hand (current)', 'On hand (new)',
+    'Variant Packed Length', 'Variant Packed Width', 'Variant Packed Height', 'Variant Packed Dimension Unit',
+  ];
 
   // Same style as the example: lower case, spaces -> "-", Swedish letters kept.
   function slugify(s) {
@@ -172,6 +215,153 @@
     return new Blob(['﻿' + text], { type: 'text/csv;charset=utf-8' });
   }
 
+  // Handles for Shopify: only a-z, 0-9 and "-" (å/ä/ö become a/a/o).
+  function shopifyHandle(h) {
+    return String(h)
+      .normalize('NFD')
+      .replace(/[\u0300-\u036f]/g, '')
+      .toLowerCase()
+      .replace(/[^a-z0-9]+/g, '-')
+      .replace(/^-+|-+$/g, '');
+  }
+
+  function stockFor(p, settings) {
+    const n = parseInt(settings.stockQty, 10);
+    if (!(n >= 0)) return null; // not tracking stock
+    return /OutOfStock|SoldOut|Discontinued/i.test(p.availability || '') ? 0 : n;
+  }
+
+  function descriptionHtml(p, withSpecs) {
+    const paras = String(p.description || '')
+      .split(/\n+/)
+      .map((t) => t.trim())
+      .filter(Boolean)
+      .map((t) => `<p>${escapeHtml(t)}</p>`)
+      .join('');
+    const specRows = withSpecs
+      ? Object.entries(p.specs || {}).map(([k, v]) => `<tr><td>${escapeHtml(k)}</td><td>${escapeHtml(v)}</td></tr>`).join('')
+      : '';
+    return paras + (specRows ? `<table>${specRows}</table>` : '');
+  }
+
+  // Returns [{handle, rows:[...]}] — one group per product (main row + one row per extra picture).
+  function buildShopifyGroups(products, settings) {
+    settings = Object.assign({}, DEFAULT_SETTINGS, settings || {});
+    const phoenix = buildRows(products, settings); // same products, same handles, same prices
+    const H = HEADERS;
+    const col = (row, name) => row[H.indexOf(name)];
+    const groups = [];
+    const used = new Set();
+    dedupe(products).forEach((p, i) => {
+      const src = phoenix[i];
+      let handle = shopifyHandle(col(src, 'Handle')) || `produkt-${p.id}`;
+      if (used.has(handle)) handle = `${handle}-${p.id}`;
+      used.add(handle);
+      const qty = stockFor(p, settings);
+      const images = (p.images || []).slice(0, 5);
+      const row = SHOPIFY_HEADERS.map(() => '');
+      const set = (name, v) => (row[SHOPIFY_HEADERS.indexOf(name)] = v == null ? '' : v);
+      set('Handle', handle);
+      set('Title', p.title);
+      set('Body (HTML)', descriptionHtml(p, settings.bodyHtml));
+      set('Vendor', col(src, 'Vendor'));
+      set('Tags', col(src, 'Tags'));
+      set('Published', 'TRUE');
+      set('Option1 Name', 'Title');
+      set('Option1 Value', 'Default Title');
+      set('Variant SKU', col(src, 'Variant SKU'));
+      set('Variant Grams', col(src, 'Variant Grams') || 0);
+      set('Variant Inventory Tracker', qty == null ? '' : 'shopify');
+      set('Variant Inventory Qty', qty == null ? '' : qty);
+      set('Variant Inventory Policy', 'deny');
+      set('Variant Fulfillment Service', 'manual');
+      set('Variant Price', col(src, 'Variant price') === '' || col(src, 'Variant price') == null ? 0 : col(src, 'Variant price'));
+      set('Variant Requires Shipping', 'TRUE');
+      set('Variant Taxable', 'TRUE');
+      set('Variant Barcode', col(src, 'Variant Barcode'));
+      if (images[0]) {
+        set('Image Src', images[0]);
+        set('Image Position', 1);
+        set('Image Alt Text', p.title);
+      }
+      set('Gift Card', 'FALSE');
+      set('Google Shopping / MPN', p.mpn || '');
+      set('Google Shopping / Condition', 'new');
+      set('Variant Weight Unit', 'kg');
+      set('Cost per item', col(src, 'Cost per item'));
+      set('Included / Sweden', 'TRUE');
+      set('Status', settings.status === 'draft' ? 'draft' : 'active');
+      const rows = [row];
+      images.slice(1).forEach((u, k) => {
+        const r = SHOPIFY_HEADERS.map(() => '');
+        r[SHOPIFY_HEADERS.indexOf('Handle')] = handle;
+        r[SHOPIFY_HEADERS.indexOf('Image Src')] = u;
+        r[SHOPIFY_HEADERS.indexOf('Image Position')] = k + 2;
+        r[SHOPIFY_HEADERS.indexOf('Image Alt Text')] = p.title;
+        rows.push(r);
+      });
+      groups.push({ handle, product: p, sku: col(src, 'Variant SKU'), qty, rows });
+    });
+    return groups;
+  }
+
+  function buildShopifyRows(products, settings) {
+    return buildShopifyGroups(products, settings).flatMap((g) => g.rows);
+  }
+
+  function buildInventoryRows(products, settings) {
+    settings = Object.assign({}, DEFAULT_SETTINGS, settings || {});
+    return buildShopifyGroups(products, settings).map((g) => {
+      const r = INVENTORY_HEADERS.map(() => '');
+      const set = (name, v) => (r[INVENTORY_HEADERS.indexOf(name)] = v == null ? '' : v);
+      set('Handle', g.handle);
+      set('Title', g.product.title);
+      set('Option1 Name', 'Title');
+      set('Option1 Value', 'Default Title');
+      set('SKU', g.sku);
+      set('Location', settings.location);
+      set('On hand (new)', g.qty == null ? '' : g.qty);
+      return r;
+    });
+  }
+
+  const csvCell = (v) => {
+    if (v === true) return 'TRUE';
+    if (v === false) return 'FALSE';
+    const s = String(v == null ? '' : v);
+    return /[",\n\r]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s;
+  };
+
+  // Shopify CSV files: plain UTF-8 without the invisible "BOM" mark (it can make
+  // Shopify misread the first header), split under ~14 MB, never splitting a product.
+  function shopifyCsvBlobs(headers, groups, maxBytes) {
+    maxBytes = maxBytes || 14 * 1024 * 1024;
+    const enc = new TextEncoder();
+    const head = headers.map(csvCell).join(',');
+    const parts = [];
+    let cur = [head];
+    let size = enc.encode(head).length;
+    for (const g of groups) {
+      const lines = g.map((r) => r.map(csvCell).join(','));
+      const n = lines.reduce((a, l) => a + enc.encode(l).length + 2, 0);
+      if (size + n > maxBytes && cur.length > 1) {
+        parts.push(cur);
+        cur = [head];
+        size = enc.encode(head).length;
+      }
+      cur.push(...lines);
+      size += n;
+    }
+    parts.push(cur);
+    return parts.map((lines) => new Blob([lines.join('\r\n') + '\r\n'], { type: 'text/csv;charset=utf-8' }));
+  }
+  function toShopifyProductCsvBlobs(products, settings) {
+    return shopifyCsvBlobs(SHOPIFY_HEADERS, buildShopifyGroups(products, settings).map((g) => g.rows));
+  }
+  function toInventoryCsvBlobs(products, settings) {
+    return shopifyCsvBlobs(INVENTORY_HEADERS, buildInventoryRows(products, settings).map((r) => [r]));
+  }
+
   // Several CSV files, each under ~14 MB (Shopify's import limit is 15 MB).
   function toCsvBlobs(products, settings, maxBytes) {
     maxBytes = maxBytes || 14 * 1024 * 1024;
@@ -202,5 +392,5 @@
     return parts.map((lines) => new Blob(['\ufeff' + lines.join('\r\n')], { type: 'text/csv;charset=utf-8' }));
   }
 
-  globalThis.EGExport = { HEADERS, DEFAULT_SETTINGS, buildRows, toXlsxBlob, toCsvBlob, toCsvBlobs, slugify, stamp, dedupe };
+  globalThis.EGExport = { SHOPIFY_HEADERS, INVENTORY_HEADERS, buildShopifyRows, buildInventoryRows, toShopifyProductCsvBlobs, toInventoryCsvBlobs, HEADERS, DEFAULT_SETTINGS, buildRows, toXlsxBlob, toCsvBlob, toCsvBlobs, slugify, stamp, dedupe };
 })();
