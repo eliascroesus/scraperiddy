@@ -17,7 +17,8 @@ let doneThisRun = 0;
 let totalThisRun = 0;
 let consecutiveFails = 0;
 let finishedRun = false;
-let dupSkipped = 0; // links we did not add because the product was already saved or queued
+let dupSkipped = 0;
+let goneSkipped = 0; // sold out or no longer on Elgiganten // links we did not add because the product was already saved or queued
 let settings = {};
 let workerTabId = null;
 // "Auto" mode learns: if opening tabs keeps adding nothing, stop doing it for
@@ -60,6 +61,7 @@ async function refreshStats() {
   $('sDone').textContent = doneThisRun;
   $('sFailed').textContent = failed.length;
   $('sDup').textContent = dupSkipped;
+  $('sGone').textContent = goneSkipped;
   const pct = totalThisRun ? Math.min(100, (doneThisRun / totalThisRun) * 100) : 0;
   $('bar').style.width = pct + '%';
   if (running && recentDurations.length >= 5) {
@@ -76,7 +78,7 @@ async function persist(force) {
   // With a huge queue, don't rewrite it after every single product.
   if (!force && Date.now() - lastPersist < 8000) return;
   lastPersist = Date.now();
-  await S.set({ queue, failed, dupSkipped, seenListings: Array.from(seenListings) });
+  await S.set({ queue, failed, dupSkipped, goneSkipped, seenListings: Array.from(seenListings) });
 }
 
 // ---------------- queue management ----------------
@@ -131,9 +133,17 @@ async function enqueue(url, kind, front, extra) {
 }
 
 // ---------------- fetching ----------------
+function goneError() {
+  const e = new Error('product no longer exists on Elgiganten');
+  e.gone = true;
+  return e;
+}
 async function fetchHtml(url) {
   const res = await fetch(url, { credentials: 'include', headers: { Accept: 'text/html' } });
+  if (res.status === 404 || res.status === 410) throw goneError();
   if (!res.ok) throw new Error(`HTTP ${res.status}`);
+  // A removed product usually sends you on to a category page instead
+  if (EG.articleId(url) && res.redirected && !EG.articleId(res.url)) throw goneError();
   const html = await res.text();
   if (html.length < 2000 || /captcha|access denied|request unsuccessful|are you a robot/i.test(html.slice(0, 5000))) {
     throw new Error('blocked or empty page');
@@ -192,6 +202,8 @@ async function inTab(tabId, func, args) {
 
 async function viaTab(url) {
   const tabId = await workerTab(url);
+  const t = await chrome.tabs.get(tabId);
+  if (EG.articleId(url) && t.url && /elgiganten\.se/.test(t.url) && !EG.articleId(t.url)) throw goneError();
   return inTab(tabId, async () => {
     const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
     // wait until the product has rendered (max ~15 s)
@@ -412,6 +424,11 @@ async function run() {
       } else {
         status(`Scraping product: ${item.url}`);
         const p = await scrapeProduct(item.url);
+        if (settings.onlyInStock && !EG.isBuyable(p) && !cache.has(p.id)) {
+          goneSkipped++;
+          log(`Skipped (${p.availability} on Elgiganten): ${p.title}`);
+          throw Object.assign(new Error('skip'), { skip: true });
+        }
         cache.set(p.id, p);
         const isNew = await EGStore.saveProduct(p);
         const missing = [p.price == null && 'price', !p.ean && 'EAN', !p.weightGrams && 'weight', !(p.images || []).length && 'images'].filter(Boolean);
@@ -421,6 +438,20 @@ async function run() {
       queueRemove(item);
       doneThisRun++;
     } catch (e) {
+      if (e.skip || e.gone) {
+        if (e.gone) {
+          goneSkipped++;
+          log(`Skipped (no longer exists on Elgiganten): ${item.url}`);
+        }
+        consecutiveFails = 0;
+        queueRemove(item);
+        doneThisRun++;
+        await persist();
+        refreshStats();
+        if (running && queue.length) await sleep(settings.delayMs + Math.random() * 600);
+        if (queue[0]) queue[0]._t0 = Date.now();
+        continue;
+      }
       consecutiveFails++;
       queueRemove(item);
       item.tries++;
@@ -535,8 +566,9 @@ let lastPreviewMode = '';
 async function renderPreview() {
   const products = allProducts();
   const mode = $('pvMode').value;
-  const unique = EGExport.dedupe(products).length;
-  const removed = products.length - unique;
+  const unique = EGExport.dedupe(products, settings).length;
+  const soldOut = settings.onlyInStock ? products.filter((p) => !EG.isBuyable(p)).length : 0;
+  const removed = products.length - soldOut - unique;
   let H, rows, what;
   if (mode === 'phoenix') {
     H = EGExport.HEADERS;
@@ -555,6 +587,7 @@ async function renderPreview() {
   lastPreviewMode = mode;
   $('pvInfo').textContent =
     `${unique} products (${rows.length} rows) · ${removed} duplicate(s) with the same EAN removed · ` +
+    (soldOut ? `${soldOut} sold-out product(s) left out · ` : '') +
     `${H.length} columns, ${what}`;
   const hide = $('pvHideEmpty').checked;
   const cols = H.map((h, i) => i).filter((i) => !hide || rows.some((r) => r[i] !== '' && r[i] != null));
@@ -619,7 +652,7 @@ function download(blob, name) {
 }
 
 // ---------------- settings ----------------
-const FIELDS = ['markup', 'roundTo9', 'skuPrefix', 'bodyHtml', 'status', 'stockQty', 'location', 'mode', 'delayMs', 'rescrape', 'autoCapture'];
+const FIELDS = ['onlyInStock', 'markup', 'roundTo9', 'skuPrefix', 'bodyHtml', 'status', 'stockQty', 'location', 'mode', 'delayMs', 'rescrape', 'autoCapture'];
 function showSettings() {
   for (const f of FIELDS) {
     const el = $(f);
@@ -641,7 +674,7 @@ async function saveSettings() {
 // ---------------- wire up ----------------
 async function init() {
   settings = await EGStore.getSettings();
-  const st = await S.get(['queue', 'failed', 'dupSkipped', 'seenListings']);
+  const st = await S.get(['queue', 'failed', 'dupSkipped', 'goneSkipped', 'seenListings']);
   (await EGStore.allProducts()).forEach((p) => cache.set(p.id, p));
   (st.queue || []).forEach((q) => queuePush(q));
   seenListings = new Set(st.seenListings || []);
@@ -651,6 +684,7 @@ async function init() {
   } catch (e) {}
   failed = st.failed || [];
   dupSkipped = st.dupSkipped || 0;
+  goneSkipped = st.goneSkipped || 0;
   showSettings();
   FIELDS.forEach((f) => $(f).addEventListener('change', () => saveSettings().then(renderTableSoon)));
   $('pvHideEmpty').addEventListener('change', renderPreview);
@@ -686,6 +720,7 @@ async function init() {
     queuedKeys.clear();
     seenListings.clear();
     dupSkipped = 0;
+    goneSkipped = 0;
     totalThisRun = doneThisRun = 0;
     await persist(true);
     refreshStats();
@@ -703,7 +738,7 @@ async function init() {
     const products = allProducts();
     if (!products.length) return alert('No products saved yet.');
     download(EGExport.toXlsxBlob(products, settings), `Elgiganten_produkter_${EGExport.stamp()}.xlsx`);
-    log(`Exported ${EGExport.dedupe(products).length} products to Excel.`);
+    log(`Exported ${EGExport.dedupe(products, settings).length} products to Excel.`);
   };
   const downloadParts = (parts, base) => {
     const st = EGExport.stamp();
@@ -714,7 +749,7 @@ async function init() {
     const products = allProducts();
     if (!products.length) return alert('No products saved yet.');
     downloadParts(EGExport.toShopifyProductCsvBlobs(products, settings), 'Shopify_produkter_Elgiganten');
-    log(`Exported ${EGExport.dedupe(products).length} products as a Shopify product import file.`);
+    log(`Exported ${EGExport.dedupe(products, settings).length} products as a Shopify product import file.`);
   };
   $('inv').onclick = async () => {
     const products = allProducts();
@@ -722,7 +757,7 @@ async function init() {
     if (!(parseInt(settings.stockQty, 10) >= 0)) return alert('First fill in "Stock quantity for in-stock products" in Settings (for example 10).');
     if (!settings.location) return alert('First fill in "Shopify location name" in Settings, spelled exactly as in Shopify (Settings → Locations).');
     downloadParts(EGExport.toInventoryCsvBlobs(products, settings), 'Shopify_lager_Elgiganten');
-    log(`Exported stock for ${EGExport.dedupe(products).length} products as a Shopify inventory file.`);
+    log(`Exported stock for ${EGExport.dedupe(products, settings).length} products as a Shopify inventory file.`);
   };
   $('search').addEventListener('input', renderTableSoon);
 

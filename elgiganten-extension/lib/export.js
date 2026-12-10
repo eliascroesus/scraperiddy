@@ -36,6 +36,7 @@
     status: 'active', // Shopify product status: active | draft
     stockQty: '', // empty = don't track stock in Shopify; a number = stock for in-stock products
     location: '', // Shopify location name, needed for the inventory CSV
+    onlyInStock: true, // leave out products Elgiganten shows as sold out / not buyable
   };
 
   /*
@@ -107,7 +108,10 @@
 
   // Remove duplicates: same article number is already impossible (it is the
   // storage key); here we also drop a product whose EAN was already seen.
-  function dedupe(products) {
+  function dedupe(products, settings) {
+    settings = Object.assign({}, DEFAULT_SETTINGS, settings || {});
+    const EG = globalThis.EG;
+    if (settings.onlyInStock && EG && EG.isBuyable) products = products.filter(EG.isBuyable);
     const byEan = new Set();
     const out = [];
     for (const p of products) {
@@ -132,7 +136,7 @@
     settings = Object.assign({}, DEFAULT_SETTINGS, settings || {});
     const usedHandles = new Map();
     const rows = [];
-    for (const p of dedupe(products)) {
+    for (const p of dedupe(products, settings)) {
       const brand = (p.brand || '').trim();
       const nameForHandle = brand && !p.title.toLowerCase().startsWith(brand.toLowerCase()) ? `${brand} ${p.title}` : p.title;
       let handle = slugify(nameForHandle) || `produkt-${p.id}`;
@@ -261,13 +265,13 @@
     const col = (row, name) => row[H.indexOf(name)];
     const groups = [];
     const used = new Set();
-    dedupe(products).forEach((p, i) => {
+    dedupe(products, settings).forEach((p, i) => {
       const src = phoenix[i];
       let handle = shopifyHandle(col(src, 'Handle')) || `produkt-${p.id}`;
       if (used.has(handle)) handle = `${handle}-${p.id}`;
       used.add(handle);
       const qty = stockFor(p, settings);
-      const images = (p.images || []).slice(0, 5);
+      const images = (p.images || []).slice(0, 10); // Shopify file: up to 10 pictures
       const row = SHOPIFY_HEADERS.map(() => '');
       const set = (name, v) => (row[SHOPIFY_HEADERS.indexOf(name)] = v == null ? '' : v);
       set('Handle', handle);
@@ -285,6 +289,10 @@
       set('Variant Inventory Policy', 'deny');
       set('Variant Fulfillment Service', 'manual');
       set('Variant Price', col(src, 'Variant price') === '' || col(src, 'Variant price') == null ? 0 : col(src, 'Variant price'));
+      // Elgiganten's "was" price (strikethrough), with the same markup, if it's higher
+      const cmp = p.compareAtPrice ? sellingPrice(p.compareAtPrice, settings) : null;
+      const now = Number(col(src, 'Variant price')) || 0;
+      if (cmp && cmp > now) set('Variant Compare At Price', cmp);
       set('Variant Requires Shipping', 'TRUE');
       set('Variant Taxable', 'TRUE');
       set('Variant Barcode', col(src, 'Variant Barcode'));

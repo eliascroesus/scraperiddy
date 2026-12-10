@@ -54,7 +54,7 @@
     const lines = String(text || '')
       .split(/\n+/)
       .map((l) => clean(l))
-      .filter(Boolean);
+      .filter((l) => l && !/^[-–•*]+$/.test(l)); // drop empty bullet lines
     while (lines.length && HEADING_LINE.test(lines[0])) lines.shift();
     if (lines.length) lines[0] = lines[0].replace(/^produktbeskrivning\s*:?\s*(?=\S)/i, '');
     return lines.join('\n');
@@ -236,7 +236,9 @@
   function parseWeightGrams(label, value) {
     if (!value) return null;
     const v = clean(value).toLowerCase();
-    const n = parseNumber(v.match(/[\d.,\s]+/) ? v.match(/\d[\d.,\s]*/)[0] : null);
+    // Swedish weights use a decimal comma ("2,542 kg" = 2.542 kg), never a thousands comma
+    const m = v.replace(/(\d)\s+(?=\d{3}\b)/g, '$1').match(/\d+(?:[.,]\d+)?/);
+    const n = m ? parseFloat(m[0].replace(',', '.')) : null;
     if (n === null || n <= 0) return null;
     const l = clean(label).toLowerCase();
     let grams;
@@ -304,8 +306,19 @@
         return [];
       }
     };
-    // Same picture in another size or on the other server => same "<number>/<file name>"
-    const keyOf = (u) => parts(u).slice(-2).join('/').toLowerCase();
+    // Elgiganten gives every picture of a product the same file name; the code before
+    // it (dv_web_D180001337393, …94, …95) is what tells them apart. The same picture
+    // on the other server (www.elgiganten.se vs next-media.elkjop.com) or in another
+    // size (?w=128) has the same "/image/<code>/<number>/<file>" part.
+    const keyOf = (u) => {
+      try {
+        const p = new URL(u).pathname;
+        const i = p.toLowerCase().indexOf('/image/');
+        return (i >= 0 ? p.slice(i) : new URL(u).host + p).toLowerCase();
+      } catch (e) {
+        return u;
+      }
+    };
     const isPicture = (u) => /\.(jpe?g|png|webp|avif)$/i.test(parts(u).slice(-1)[0] || '');
     const bad = (u) =>
       BAD_IMG.test(u) || /\/brand\/|\/resource\/|noclip|sustainab|hallbar|garanti|warranty|banner|campaign|kampanj/i.test(u);
@@ -326,6 +339,12 @@
         seen.add(k);
         return true;
       });
+  }
+
+  // Can it be bought online right now? Unknown counts as yes.
+  function isBuyable(p) {
+    const a = String((p && p.availability) || '');
+    return !a || /^(InStock|LimitedAvailability|OnlineOnly)$/i.test(a);
   }
 
   // ---------- main ----------
@@ -371,8 +390,13 @@
     let brand = clean(first(ldBrand, specBrand && specBrand.value, flightBrand, title.split(' ')[0]));
 
     // Price
+    // Elgiganten lists a consumer offer ("Standard Price") and a business offer
+    // (price without VAT). We want the consumer one.
     let offers = ld && ld.offers;
-    if (Array.isArray(offers)) offers = offers[0];
+    if (Array.isArray(offers)) offers = offers.find((o) => o && !/business|företag/i.test(o.name || '')) || offers[0];
+    const specs2 = offers && offers.priceSpecification ? [].concat(offers.priceSpecification) : [];
+    const strike = specs2.find((x) => x && /Strikethrough/i.test(x.priceType || '') || /original/i.test((x && x.name) || ''));
+    const compareAtPrice = strike ? parseNumber(strike.price) : null;
     // Nothing at Elgiganten costs under 5 kr: a smaller number is some other figure
     // on the page (e.g. a monthly fee or a currency rate), not the price.
     const sane = (n) => (n !== null && n >= 5 && n < 1000000 ? n : null);
@@ -400,6 +424,7 @@
 
     // Availability
     const availability = offers && offers.availability ? String(offers.availability).replace(/^https?:\/\/schema\.org\//i, '') : null;
+    // Elgiganten puts a placeholder price (e.g. 0.77) on sold-out products.
 
     // EAN / barcode
     let ean = null;
@@ -421,7 +446,7 @@
 
     // Weight -> grams (prefer weight incl. packaging, that's what shipping uses)
     let weightGrams = null;
-    const wPack = specLookup(specs, [/(förpackning|med förpackning|brutto|frakt|paket).*vikt|vikt.*(förpackning|brutto|frakt|paket)/i]);
+    const wPack = specLookup(specs, [/(förpackning|emballage|brutto|frakt|paket).*vikt|vikt.*(förpackning|emballage|brutto|frakt|paket)/i]);
     const wProd = specLookup(specs, [/^vikt/i, /produktvikt/i, /nettovikt/i, /vikt/i], /(kapacitet|max|belastning|tvätt|last|bär)/i);
     if (wPack) weightGrams = parseWeightGrams(wPack.key, wPack.value);
     if (!weightGrams && wProd) weightGrams = parseWeightGrams(wProd.key, wProd.value);
@@ -477,6 +502,7 @@
       breadcrumbs: crumbs,
       description,
       price,
+      compareAtPrice: compareAtPrice && price && compareAtPrice > price ? compareAtPrice : null,
       currency: (offers && offers.priceCurrency) || 'SEK',
       availability,
       ean,
@@ -555,5 +581,6 @@
     cleanImages,
     tidyLines,
     validEan,
+    isBuyable,
   };
 })();
