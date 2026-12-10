@@ -30,7 +30,9 @@
     skuPrefix: '',
     bodyHtml: false, // example file leaves Body (HTML) empty
     mode: 'auto', // auto | fast | thorough
-    delayMs: 1200,
+    delayMs: 1200, // (older versions) — replaced by speed
+    speed: 'fast', // careful | normal | fast | turbo
+    newestFirst: true,
     rescrape: false,
     autoCapture: false,
     status: 'active', // Shopify product status: active | draft

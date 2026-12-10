@@ -30,7 +30,6 @@ const queuedKeys = new Set(); // what is in the queue right now
 let seenListings = new Set(); // category pages already visited (whole-store crawl)
 const ORIGIN = 'https://www.elgiganten.se';
 const STORE_TOKEN = 'elgiganten:hela-butiken';
-const recentDurations = []; // seconds per product, for the time-left estimate
 const keyOf = (item) => (item.kind === 'product' ? 'p' + EG.articleId(item.url) : item.kind + ':' + item.url);
 function queuePush(item, front) {
   front ? queue.unshift(item) : queue.push(item);
@@ -64,11 +63,12 @@ async function refreshStats() {
   $('sGone').textContent = goneSkipped;
   const pct = totalThisRun ? Math.min(100, (doneThisRun / totalThisRun) * 100) : 0;
   $('bar').style.width = pct + '%';
-  if (running && recentDurations.length >= 5) {
-    const avg = recentDurations.reduce((a, b) => a + b, 0) / recentDurations.length;
-    const products = queue.filter((q) => q.kind === 'product').length;
-    const h = (avg * products) / 3600;
-    $('eta').textContent = products ? `About ${h >= 1 ? h.toFixed(1) + ' hours' : Math.ceil(h * 60) + ' minutes'} left for ${products} products (${avg.toFixed(1)} s each)` : '';
+  while (completions.length && completions[0] < Date.now() - 120000) completions.shift(); // last 2 minutes
+  if (running && completions.length >= 5) {
+    const perMin = (completions.length / Math.max(1, Date.now() - completions[0])) * 60000;
+    const h = queue.length / perMin / 60;
+    $('eta').textContent = `${Math.round(perMin)} pages per minute · ${Math.min(allowedWorkers, speed().workers)} at a time · about ${h >= 1 ? h.toFixed(1) + ' hours' : Math.ceil(h * 60) + ' minutes'} left for ${queue.length} pages · ${(bytesRead / 1048576).toFixed(0)} MB downloaded`;
+    if (!/Waiting|Paused/.test($('status').textContent) || backoffUntil < Date.now()) status(`Working… ${inFlight.size} pages being read right now.`);
   } else $('eta').textContent = '';
   $('start').disabled = running;
   $('pause').disabled = !running;
@@ -76,9 +76,11 @@ async function refreshStats() {
 let lastPersist = 0;
 async function persist(force) {
   // With a huge queue, don't rewrite it after every single product.
-  if (!force && Date.now() - lastPersist < 8000) return;
+  // With hundreds of thousands of waiting pages, saving the list is heavy: every 30 s is plenty.
+  if (!force && Date.now() - lastPersist < 30000) return;
   lastPersist = Date.now();
-  await S.set({ queue, failed, dupSkipped, goneSkipped, seenListings: Array.from(seenListings) });
+  const q = queue.length && inFlight.size ? [...inFlight, ...queue] : queue;
+  await S.set({ queue: q.map(({ url, kind, tries, discover }) => (discover ? { url, kind, tries, discover } : { url, kind, tries })), failed, dupSkipped, goneSkipped, seenListings: Array.from(seenListings) });
 }
 
 // ---------------- queue management ----------------
@@ -138,23 +140,65 @@ function goneError() {
   e.gone = true;
   return e;
 }
-async function fetchHtml(url) {
-  const res = await fetch(url, { credentials: 'include', headers: { Accept: 'text/html' } });
+// Is the product block at the top of the page already telling us it's sold out?
+function soldOutEarly(html) {
+  const m = html.match(/"@type"\s*:\s*"Product"/);
+  if (!m) return false;
+  const end = html.indexOf('</script>', m.index);
+  if (end < 0) return false;
+  const block = html.slice(m.index, end);
+  return /"availability"\s*:\s*"https?:\/\/schema\.org\/(SoldOut|OutOfStock|Discontinued)"/i.test(block) && !/schema\.org\/InStock/i.test(block);
+}
+
+// partial: for product pages. Everything we need is in the first ~150 KB of a
+// 600-900 KB page, so stop reading at 300 KB — and at ~30 KB if it's sold out.
+async function fetchHtml(url, partial) {
+  const ctrl = new AbortController();
+  const res = await fetch(url, { credentials: 'include', headers: { Accept: 'text/html' }, signal: ctrl.signal });
   if (res.status === 404 || res.status === 410) throw goneError();
+  if (res.status === 429 || res.status === 403 || res.status === 503) throw Object.assign(new Error(`HTTP ${res.status}`), { rate: true });
   if (!res.ok) throw new Error(`HTTP ${res.status}`);
   // A removed product usually sends you on to a category page instead
   if (EG.articleId(url) && res.redirected && !EG.articleId(res.url)) throw goneError();
-  const html = await res.text();
-  if (html.length < 2000 || /captcha|access denied|request unsuccessful|are you a robot/i.test(html.slice(0, 5000))) {
+  let html = '';
+  let cut = false;
+  if (partial && res.body) {
+    const reader = res.body.getReader();
+    const dec = new TextDecoder();
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      html += dec.decode(value, { stream: true });
+      if (html.length > 300000 || (html.length > 25000 && soldOutEarly(html))) {
+        cut = true;
+        break;
+      }
+    }
+    if (cut) {
+      try {
+        reader.cancel();
+        ctrl.abort();
+      } catch (e) {}
+    }
+  } else html = await res.text();
+  if ((!cut && html.length < 2000) || /captcha|access denied|request unsuccessful|are you a robot/i.test(html.slice(0, 5000))) {
     throw new Error('blocked or empty page');
   }
-  return html;
+  bytesRead += html.length;
+  return partial ? { html, cut } : html;
 }
+let bytesRead = 0;
 
+const parse = (html) => new DOMParser().parseFromString(html, 'text/html');
 async function viaFetch(url) {
-  const html = await fetchHtml(url);
-  const doc = new DOMParser().parseFromString(html, 'text/html');
-  return EG.extractProduct(doc, url);
+  const { html, cut } = await fetchHtml(url, true);
+  let p = EG.extractProduct(parse(html), url);
+  // The shortened read missed something on a product we want: read the whole page once.
+  if (cut && p && EG.isBuyable(p) && (!p.weightGrams || !(p.images || []).length || p.price == null)) {
+    const full = EG.extractProduct(parse(await fetchHtml(url)), url);
+    p = merge(full, p);
+  }
+  return p;
 }
 
 // ---------------- background tab ----------------
@@ -243,14 +287,17 @@ async function scrapeProduct(url) {
     try {
       p = await viaFetch(url);
     } catch (e) {
+      if (e.gone || e.rate) throw e;
       fastErr = e.message;
     }
   }
+  // Sold out: nothing more to learn, don't spend time opening it in a tab
+  if (p && !EG.isBuyable(p)) return p;
   const incomplete = !p || p.price == null || !(p.images || []).length || !p.ean;
   const seriouslyIncomplete = !p || p.price == null || !(p.images || []).length;
   const useTab = mode === 'thorough' || (mode === 'auto' && (seriouslyIncomplete || (incomplete && tabFallbackUseless < 5)));
   if (useTab) {
-    const t = await viaTab(url);
+    const t = await withTab(() => viaTab(url));
     if (p && t && !seriouslyIncomplete) {
       // learn whether opening tabs is worth it
       const gained = (!p.ean && t.ean) || (!p.weightGrams && t.weightGrams);
@@ -293,7 +340,7 @@ async function collectListing(url, discover) {
       links.forEach((l) => found.set(l.id, l));
       status(`Collecting product links… page ${n}, ${found.size} found`);
       if (found.size === before) break;
-      await sleep(Math.max(400, settings.delayMs / 2));
+      await sleep(Math.max(300, speed().delay));
     }
     log(`  fast pass: ${found.size} product links`);
   }
@@ -301,8 +348,7 @@ async function collectListing(url, discover) {
   if (settings.mode !== 'fast' && running) {
     status(`Opening the category and loading all products (pressing "Visa fler")…`);
     try {
-      const tabId = await workerTab(url);
-      const links = (await inTab(tabId, () => EG.collectListingLive())) || [];
+      const links = (await withTab(async () => inTab(await workerTab(url), () => EG.collectListingLive()))) || [];
       const before = found.size;
       links.forEach((l) => found.set(l.id, l));
       log(`  tab pass: ${links.length} links (${found.size - before} new)`);
@@ -394,66 +440,103 @@ async function discoverStore() {
   }
 }
 
-// ---------------- main loop ----------------
-async function run() {
-  if (running) return;
-  running = true;
-  consecutiveFails = 0;
-  if (queue[0]) queue[0]._t0 = Date.now();
+// ---------------- main loop (several pages at once) ----------------
+// Speed presets: how many pages are downloaded at the same time, and the pause
+// each of those "workers" takes between pages.
+const SPEEDS = {
+  careful: { workers: 2, delay: 1200 },
+  normal: { workers: 4, delay: 600 },
+  fast: { workers: 8, delay: 300 },
+  turbo: { workers: 16, delay: 100 },
+};
+const MAX_WORKERS = 16;
+const speed = () => SPEEDS[settings.speed] || SPEEDS.fast;
+let allowedWorkers = 1; // lowered automatically if Elgiganten says "slow down"
+let backoffUntil = 0;
+let okSinceBackoff = 0;
+const inFlight = new Set();
+const completions = []; // finish times, for pages-per-minute and time left
+
+// Only one background tab at a time (several workers can't share it).
+let tabChain = Promise.resolve();
+function withTab(fn) {
+  const p = tabChain.then(fn, fn);
+  tabChain = p.catch(() => {});
+  return p;
+}
+
+// Newer products have higher article numbers and are far more likely to still be
+// sold, so do them first. Category / whole-store items stay at the front.
+function sortNewestFirst() {
+  const t = Date.now();
+  const ranked = queue.map((q) => [q.kind === 'product' ? Number(EG.articleId(q.url)) || 0 : Infinity, q]);
+  ranked.sort((a, b) => b[0] - a[0]);
+  queue = ranked.map((r) => r[1]);
+  log(`Sorted ${queue.length} waiting pages: newest products first (${Date.now() - t} ms).`);
+}
+
+function takeNext() {
+  const item = queue.shift();
+  if (item) inFlight.add(item);
+  return item;
+}
+function finishItem(item) {
+  inFlight.delete(item);
+  queuedKeys.delete(keyOf(item));
+}
+
+async function handle(item) {
   try {
-    chrome.power.requestKeepAwake('system'); // stop the computer from going to sleep while scraping
-  } catch (e) {}
-  if (!totalThisRun) totalThisRun = queue.length;
-  refreshStats();
-  log('Started.');
-  while (running && queue.length) {
-    settings = await EGStore.getSettings();
-    const item = queue[0];
-    try {
-      if (item.kind === 'store') {
-        log('Whole store: reading the full product list…');
-        await discoverStore();
-      } else if (item.kind === 'listing') {
-        status(`Reading category: ${item.url}`);
-        log(`Category: ${item.url}`);
-        const links = await collectListing(item.url, item.discover);
-        let added = 0;
-        for (const l of links) if (await enqueue(l.url, 'product')) added++;
-        log(`  → ${links.length} products found, ${added} new added to the queue.`);
-        if (!links.length && !item.discover) throw new Error('no product links found on this page');
-      } else {
-        status(`Scraping product: ${item.url}`);
-        const p = await scrapeProduct(item.url);
-        if (settings.onlyInStock && !EG.isBuyable(p) && !cache.has(p.id)) {
-          goneSkipped++;
-          log(`Skipped (${p.availability} on Elgiganten): ${p.title}`);
-          throw Object.assign(new Error('skip'), { skip: true });
-        }
-        cache.set(p.id, p);
-        const isNew = await EGStore.saveProduct(p);
-        const missing = [p.price == null && 'price', !p.ean && 'EAN', !p.weightGrams && 'weight', !(p.images || []).length && 'images'].filter(Boolean);
-        log(`${isNew ? 'Saved' : 'Updated'}: ${p.title}${missing.length ? `  (missing: ${missing.join(', ')})` : ''}`);
+    if (item.kind === 'store') {
+      log('Whole store: reading the full product list…');
+      await discoverStore();
+      if (settings.newestFirst !== false) sortNewestFirst();
+    } else if (item.kind === 'listing') {
+      log(`Category: ${item.url}`);
+      const links = await collectListing(item.url, item.discover);
+      let added = 0;
+      for (const l of links) if (await enqueue(l.url, 'product')) added++;
+      log(`  → ${links.length} products found, ${added} new added to the queue.`);
+      if (!links.length && !item.discover) throw new Error('no product links found on this page');
+    } else {
+      const p = await scrapeProduct(item.url);
+      if (settings.onlyInStock && !EG.isBuyable(p) && !cache.has(p.id)) {
+        throw Object.assign(new Error(`${p.availability} on Elgiganten`), { skip: true, title: p.title });
       }
+      cache.set(p.id, p);
+      const isNew = await EGStore.saveProduct(p);
+      const missing = [p.price == null && 'price', !p.ean && 'EAN', !p.weightGrams && 'weight', !(p.images || []).length && 'images'].filter(Boolean);
+      log(`${isNew ? 'Saved' : 'Updated'}: ${p.title}${missing.length ? `  (missing: ${missing.join(', ')})` : ''}`);
+      renderTableSoon();
+    }
+    consecutiveFails = 0;
+    finishItem(item);
+    doneThisRun++;
+    completions.push(Date.now());
+    // Going well: carefully add workers back after a slow-down
+    if (++okSinceBackoff >= 150 && allowedWorkers < speed().workers) {
+      allowedWorkers++;
+      okSinceBackoff = 0;
+    }
+  } catch (e) {
+    if (e.skip || e.gone) {
+      goneSkipped++;
+      if (goneSkipped % 25 === 1 || e.title) log(`Skipped (${e.gone ? 'no longer exists' : e.message}): ${e.title || item.url}`);
       consecutiveFails = 0;
-      queueRemove(item);
+      finishItem(item);
       doneThisRun++;
-    } catch (e) {
-      if (e.skip || e.gone) {
-        if (e.gone) {
-          goneSkipped++;
-          log(`Skipped (no longer exists on Elgiganten): ${item.url}`);
-        }
-        consecutiveFails = 0;
-        queueRemove(item);
-        doneThisRun++;
-        await persist();
-        refreshStats();
-        if (running && queue.length) await sleep(settings.delayMs + Math.random() * 600);
-        if (queue[0]) queue[0]._t0 = Date.now();
-        continue;
-      }
+      completions.push(Date.now());
+    } else if (e.rate) {
+      // Elgiganten asked us to slow down: put the page back, halve the speed, wait.
+      inFlight.delete(item);
+      queue.unshift(item);
+      allowedWorkers = Math.max(1, Math.floor(allowedWorkers / 2));
+      okSinceBackoff = 0;
+      backoffUntil = Math.max(backoffUntil, Date.now() + 60000);
+      log(`Elgiganten said "too many requests" — slowing down to ${allowedWorkers} at a time and waiting 1 minute.`);
+    } else {
       consecutiveFails++;
-      queueRemove(item);
+      finishItem(item);
       item.tries++;
       if (item.tries < 3) {
         queuePush(item);
@@ -463,22 +546,64 @@ async function run() {
         doneThisRun++;
         log(`FAILED after 3 tries (${e.message}): ${item.url}`);
       }
-      if (consecutiveFails >= 6) {
+      if (consecutiveFails >= 12) {
         running = false;
         status('Paused: many pages in a row failed. Elgiganten may be asking for a "are you human" check. Open elgiganten.se in a normal tab, click around for a moment, then press Start again.', true);
-        log('Auto-paused after 6 failures in a row.');
+        log('Auto-paused after 12 failures in a row.');
       }
     }
-    if (item.kind === 'product') {
-      recentDurations.push((Date.now() - (item._t0 || Date.now())) / 1000);
-      if (recentDurations.length > 30) recentDurations.shift();
-    }
-    await persist();
-    refreshStats();
-    renderTableSoon();
-    if (running && queue.length) await sleep(settings.delayMs + Math.random() * 600);
-    if (queue[0]) queue[0]._t0 = Date.now();
   }
+  persist();
+  refreshStats();
+}
+
+async function worker(n) {
+  while (running) {
+    if (n >= Math.min(allowedWorkers, speed().workers)) {
+      if (!queue.length && !inFlight.size) return;
+      await sleep(1500);
+      continue;
+    }
+    const wait = backoffUntil - Date.now();
+    if (wait > 0) {
+      status(`Waiting ${Math.ceil(wait / 1000)} s because Elgiganten asked to slow down…`, true);
+      await sleep(Math.min(wait, 5000));
+      continue;
+    }
+    // Category / whole-store pages: one at a time, and only by worker 0.
+    if (queue[0] && queue[0].kind !== 'product' && n !== 0) {
+      await sleep(1000);
+      continue;
+    }
+    const item = takeNext();
+    if (!item) {
+      if (!inFlight.size) return;
+      await sleep(500);
+      continue;
+    }
+    await handle(item);
+    const d = speed().delay;
+    if (running) await sleep(d + Math.random() * d);
+  }
+}
+
+async function run() {
+  if (running) return;
+  running = true;
+  consecutiveFails = 0;
+  allowedWorkers = speed().workers;
+  okSinceBackoff = 0;
+  try {
+    chrome.power.requestKeepAwake('system'); // stop the computer from going to sleep while scraping
+  } catch (e) {}
+  if (settings.newestFirst !== false && queue.length > 1) sortNewestFirst();
+  if (!totalThisRun) totalThisRun = queue.length;
+  refreshStats();
+  log(`Started: up to ${speed().workers} pages at the same time.`);
+  await Promise.all(Array.from({ length: MAX_WORKERS }, (_, i) => worker(i)));
+  // anything still marked in progress goes back into the queue
+  for (const it of inFlight) queue.unshift(it);
+  inFlight.clear();
   if (running) {
     status(`Finished. ${doneThisRun} pages done${failed.length ? `, ${failed.length} failed (press "Retry failed")` : ''}. You can export now.`);
     log('Queue finished.');
@@ -652,7 +777,7 @@ function download(blob, name) {
 }
 
 // ---------------- settings ----------------
-const FIELDS = ['onlyInStock', 'markup', 'roundTo9', 'skuPrefix', 'bodyHtml', 'status', 'stockQty', 'location', 'mode', 'delayMs', 'rescrape', 'autoCapture'];
+const FIELDS = ['onlyInStock', 'markup', 'roundTo9', 'skuPrefix', 'bodyHtml', 'status', 'stockQty', 'location', 'mode', 'speed', 'newestFirst', 'rescrape', 'autoCapture'];
 function showSettings() {
   for (const f of FIELDS) {
     const el = $(f);
