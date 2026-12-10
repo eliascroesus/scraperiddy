@@ -13,6 +13,14 @@ sheet with **exactly the same 66 columns** as `Phoenix_nya_produkter.xlsx`.
 
 ## Use
 
+- **The whole store:** click the extension icon (or the dashboard) → **Scrape the ENTIRE store**.
+  It first reads Elgiganten's own list of every product page (the sitemap made for
+  Google), so it knows about all products within seconds, then scrapes them one by
+  one. If that list isn't available it walks through every category instead.
+  Expect it to take a day or more for the full store; the dashboard shows the time
+  left. It keeps the computer awake while running, and you can pause and continue
+  later (even after closing Chrome).
+
 - **A whole category:** open the category on elgiganten.se (e.g. *Spelkonsoler*),
   click the extension icon → **Scrape every product in this category**. The
   dashboard opens and works through every product by itself. Keep the dashboard tab open.
@@ -52,6 +60,12 @@ same 66 column names in the same order (with Excel column letters A, B, C …),
 exactly as the downloaded file will look. New rows flash green. Tick *Hide columns
 that are empty in every row* to see only the filled ones (the download always
 has all 66).
+
+## Big exports
+
+Shopify accepts CSV files up to 15 MB, so a large CSV export is automatically split
+into several files (`…_del1av3.csv`, `…_del2av3.csv`, …). Import them one after another.
+The Excel file is always one file.
 
 ## Duplicates
 

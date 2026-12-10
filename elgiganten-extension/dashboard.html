@@ -63,6 +63,7 @@
     <h2>1 · Add pages to scrape</h2>
     <textarea id="urls" placeholder="Paste Elgiganten links here, one per line.&#10;Category / search links → every product in them is collected.&#10;Product links → just that product."></textarea>
     <button class="primary" id="add">Add to queue</button>
+    <button class="primary" id="wholeStore" style="background:#0a5c2d">Scrape the ENTIRE store (every product)</button>
     <span class="hint">Tip: on any Elgiganten page you can also click the extension icon.</span>
   </section>
 
@@ -81,6 +82,7 @@
     <button class="danger" id="clearQueue">Empty queue</button>
     <div class="bar"><div id="bar"></div></div>
     <div id="status">Idle.</div>
+    <div class="hint" id="eta" style="margin-top:6px"></div>
   </section>
 
   <section class="card">

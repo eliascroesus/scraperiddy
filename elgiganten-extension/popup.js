@@ -47,6 +47,9 @@ async function init() {
     await EGStore.setSettings(s);
   };
   $('openDash').onclick = () => openDashboard();
+  $('wholeStore').onclick = () => {
+    if (confirm('Scrape EVERY product on elgiganten.se?\n\nThis can take a day or more. Keep the dashboard tab open and the computer on. You can pause any time and continue later.')) openDashboard(['elgiganten:hela-butiken']);
+  };
 
   const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
   const url = (tab && tab.url) || '';

@@ -172,5 +172,35 @@
     return new Blob(['﻿' + text], { type: 'text/csv;charset=utf-8' });
   }
 
-  globalThis.EGExport = { HEADERS, DEFAULT_SETTINGS, buildRows, toXlsxBlob, toCsvBlob, slugify, stamp, dedupe };
+  // Several CSV files, each under ~14 MB (Shopify's import limit is 15 MB).
+  function toCsvBlobs(products, settings, maxBytes) {
+    maxBytes = maxBytes || 14 * 1024 * 1024;
+    const rows = buildRows(products, settings);
+    const cell = (v) => {
+      if (v === true) return 'TRUE';
+      if (v === false) return 'FALSE';
+      const s = String(v == null ? '' : v);
+      return /[",\n\r]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s;
+    };
+    const enc = new TextEncoder();
+    const head = HEADERS.map(cell).join(',');
+    const parts = [];
+    let cur = [head];
+    let size = enc.encode(head).length;
+    for (const r of rows) {
+      const line = r.map(cell).join(',');
+      const n = enc.encode(line).length + 2;
+      if (size + n > maxBytes && cur.length > 1) {
+        parts.push(cur);
+        cur = [head];
+        size = enc.encode(head).length;
+      }
+      cur.push(line);
+      size += n;
+    }
+    parts.push(cur);
+    return parts.map((lines) => new Blob(['\ufeff' + lines.join('\r\n')], { type: 'text/csv;charset=utf-8' }));
+  }
+
+  globalThis.EGExport = { HEADERS, DEFAULT_SETTINGS, buildRows, toXlsxBlob, toCsvBlob, toCsvBlobs, slugify, stamp, dedupe };
 })();

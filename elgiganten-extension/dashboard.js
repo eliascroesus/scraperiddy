@@ -23,6 +23,24 @@ let workerTabId = null;
 // "Auto" mode learns: if opening tabs keeps adding nothing, stop doing it for
 // products that the fast way already read well enough.
 let tabFallbackUseless = 0;
+// Fast lookups so the queue can hold tens of thousands of links.
+const cache = new Map(); // article number -> saved product (mirror of storage)
+const queuedKeys = new Set(); // what is in the queue right now
+let seenListings = new Set(); // category pages already visited (whole-store crawl)
+const ORIGIN = 'https://www.elgiganten.se';
+const STORE_TOKEN = 'elgiganten:hela-butiken';
+const recentDurations = []; // seconds per product, for the time-left estimate
+const keyOf = (item) => (item.kind === 'product' ? 'p' + EG.articleId(item.url) : item.kind + ':' + item.url);
+function queuePush(item, front) {
+  front ? queue.unshift(item) : queue.push(item);
+  queuedKeys.add(keyOf(item));
+}
+// Remove exactly this item (something may have been put in front of it meanwhile).
+function queueRemove(item) {
+  const i = queue[0] === item ? 0 : queue.indexOf(item);
+  if (i >= 0) queue.splice(i, 1);
+  queuedKeys.delete(keyOf(item));
+}
 
 // ---------------- logging / UI ----------------
 function log(msg) {
@@ -37,22 +55,33 @@ function status(msg, warn) {
   $('status').className = warn ? 'warn' : '';
 }
 async function refreshStats() {
-  $('sSaved').textContent = await EGStore.count();
+  $('sSaved').textContent = cache.size;
   $('sQueue').textContent = queue.length;
   $('sDone').textContent = doneThisRun;
   $('sFailed').textContent = failed.length;
   $('sDup').textContent = dupSkipped;
   const pct = totalThisRun ? Math.min(100, (doneThisRun / totalThisRun) * 100) : 0;
   $('bar').style.width = pct + '%';
+  if (running && recentDurations.length >= 5) {
+    const avg = recentDurations.reduce((a, b) => a + b, 0) / recentDurations.length;
+    const products = queue.filter((q) => q.kind === 'product').length;
+    const h = (avg * products) / 3600;
+    $('eta').textContent = products ? `About ${h >= 1 ? h.toFixed(1) + ' hours' : Math.ceil(h * 60) + ' minutes'} left for ${products} products (${avg.toFixed(1)} s each)` : '';
+  } else $('eta').textContent = '';
   $('start').disabled = running;
   $('pause').disabled = !running;
 }
-async function persist() {
-  await S.set({ queue, failed, dupSkipped });
+let lastPersist = 0;
+async function persist(force) {
+  // With a huge queue, don't rewrite it after every single product.
+  if (!force && Date.now() - lastPersist < 8000) return;
+  lastPersist = Date.now();
+  await S.set({ queue, failed, dupSkipped, seenListings: Array.from(seenListings) });
 }
 
 // ---------------- queue management ----------------
 function classify(url) {
+  if (url === STORE_TOKEN) return 'store';
   if (!/^https?:\/\/(www\.)?elgiganten\.se\//i.test(url)) return null;
   return EG.articleId(url) ? 'product' : 'listing';
 }
@@ -73,29 +102,30 @@ async function addUrls(text) {
     }
     const url = kind === 'product' ? EG.canonicalProductUrl(raw) : raw;
     if (await enqueue(url, kind, true)) added++;
+    if (kind === 'store') log('Whole store added: it will first fetch the list of ALL Elgiganten products, then scrape them one by one.');
     else skipped++;
   }
   log(`Added ${added} link(s) to the queue${skipped ? `, skipped ${skipped}` : ''}.`);
-  await persist();
+  await persist(true);
   refreshStats();
 }
 
-async function enqueue(url, kind, front) {
-  if (kind === 'product') {
-    const id = EG.articleId(url);
-    if (queue.some((q) => q.kind === 'product' && EG.articleId(q.url) === id) || (!settings.rescrape && (await EGStore.has(id)))) {
-      dupSkipped++;
-      return false;
-    }
-  } else if (queue.some((q) => q.url === url)) return false;
+async function enqueue(url, kind, front, extra) {
+  const item = Object.assign({ url, kind, tries: 0 }, extra || {});
+  if (queuedKeys.has(keyOf(item))) {
+    if (kind === 'product') dupSkipped++;
+    return false;
+  }
+  if (kind === 'product' && !settings.rescrape && cache.has(EG.articleId(url))) {
+    dupSkipped++;
+    return false;
+  }
   if (finishedRun) {
     finishedRun = false;
     totalThisRun = doneThisRun = 0;
   }
-  const item = { url, kind, tries: 0 };
-  // Category links go first so we quickly learn how many products there are.
-  if (front && kind === 'listing') queue.unshift(item);
-  else queue.push(item);
+  // Category / whole-store links go first so we quickly learn how many products there are.
+  queuePush(item, front && kind !== 'product');
   totalThisRun++;
   return true;
 }
@@ -132,6 +162,7 @@ async function workerTab(url) {
   }
   const tab = await chrome.tabs.create({ url: 'about:blank', active: false });
   workerTabId = tab.id;
+  chrome.tabs.update(tab.id, { autoDiscardable: false }).catch(() => {});
   const done = waitForLoad(tab.id, 45000);
   await chrome.tabs.update(tab.id, { url });
   await done;
@@ -222,7 +253,7 @@ async function scrapeProduct(url) {
 }
 
 // ---------------- category / search pages ----------------
-async function collectListing(url) {
+async function collectListing(url, discover) {
   const found = new Map();
   // 1) Fast: walk ?page=1,2,3… until a page shows nothing new.
   if (settings.mode !== 'thorough') {
@@ -231,7 +262,17 @@ async function collectListing(url) {
       if (n > 1) u.searchParams.set('page', n);
       let links;
       try {
-        links = EG.productLinks(await fetchHtml(u.href), u.href);
+        const html = await fetchHtml(u.href);
+        links = EG.productLinks(html, u.href);
+        if (n === 1 && discover) {
+          let more = 0;
+          for (const c of categoryLinks(html)) {
+            if (seenListings.has(c) || seenListings.size > 6000) continue;
+            seenListings.add(c);
+            if (await enqueue(c, 'listing', false, { discover: true })) more++;
+          }
+          if (more) log(`  found ${more} more category pages to visit`);
+        }
       } catch (e) {
         log(`  page ${n}: ${e.message}`);
         break;
@@ -260,11 +301,96 @@ async function collectListing(url) {
   return Array.from(found.values());
 }
 
+// ---------------- whole store ----------------
+async function fetchText(url) {
+  const res = await fetch(url, { credentials: 'include' });
+  if (!res.ok) throw new Error(`HTTP ${res.status}`);
+  const buf = new Uint8Array(await res.arrayBuffer());
+  if (buf[0] === 0x1f && buf[1] === 0x8b) {
+    // .xml.gz file
+    const stream = new Blob([buf]).stream().pipeThrough(new DecompressionStream('gzip'));
+    return new Response(stream).text();
+  }
+  return new TextDecoder().decode(buf);
+}
+
+// Shops publish a "sitemap": a list of every page, made for Google. Reading it
+// is the fastest and most complete way to get every product link.
+async function sitemapProducts() {
+  const start = [];
+  try {
+    const robots = await fetchText(ORIGIN + '/robots.txt');
+    for (const m of robots.matchAll(/^\s*sitemap:\s*(\S+)/gim)) start.push(m[1].trim());
+  } catch (e) {
+    log(`  robots.txt: ${e.message}`);
+  }
+  if (!start.length) start.push(ORIGIN + '/sitemap.xml', ORIGIN + '/sitemap_index.xml');
+  log(`  sitemap starting points: ${start.join(', ')}`);
+  const todo = [...start];
+  const seen = new Set();
+  const found = new Map();
+  while (todo.length && running && seen.size < 2000) {
+    const sm = todo.shift();
+    if (seen.has(sm)) continue;
+    seen.add(sm);
+    let xml;
+    try {
+      xml = await fetchText(sm);
+    } catch (e) {
+      log(`  sitemap ${sm}: ${e.message}`);
+      continue;
+    }
+    const isIndex = /<sitemapindex/i.test(xml);
+    const before = found.size;
+    for (const m of xml.matchAll(/<loc>\s*(?:<!\[CDATA\[)?\s*([^<\]\s]+)/gi)) {
+      const loc = m[1].replace(/&amp;/g, '&');
+      if (isIndex || /\.xml(\.gz)?(\?|$)/i.test(loc)) todo.push(loc);
+      else {
+        const id = EG.articleId(loc);
+        if (id && !found.has(id)) found.set(id, EG.canonicalProductUrl(loc));
+      }
+    }
+    if (!isIndex) log(`  ${sm}: ${found.size - before} products`);
+    status(`Reading Elgiganten's list of all products… ${found.size} found so far`);
+    await sleep(300);
+  }
+  return found;
+}
+
+// Links to other category pages on a page (used only if there is no sitemap).
+const NOT_CATEGORY = /\/(product|kundservice|customer|konto|account|login|logga|varukorg|cart|checkout|kassa|butik|store-?locator|stores|om-oss|about|jobb|karriar|press|villkor|integritet|cookie|nyhetsbrev|blogg?|artiklar|inspiration|tjanster|services|search|sok)(\/|$)/i;
+function categoryLinks(html) {
+  const out = new Set();
+  for (const m of html.matchAll(/href="((?:https:\/\/www\.elgiganten\.se)?\/[a-z0-9][^"#?]*)"/gi)) {
+    const u = new URL(m[1].replace(/&amp;/g, '&'), ORIGIN);
+    if (u.host !== 'www.elgiganten.se' || NOT_CATEGORY.test(u.pathname) || /\.(js|css|png|jpe?g|svg|webp|xml|json|pdf)$/i.test(u.pathname)) continue;
+    out.add(u.origin + u.pathname.replace(/\/$/, ''));
+  }
+  return Array.from(out);
+}
+
+async function discoverStore() {
+  status('Fetching the list of every product in the store…');
+  const found = await sitemapProducts();
+  let added = 0;
+  for (const url of found.values()) if (await enqueue(url, 'product')) added++;
+  log(`  → sitemap: ${found.size} products in the store, ${added} new added to the queue (the rest are already saved or queued).`);
+  if (found.size < 50) {
+    log('  The sitemap gave too few products, so it will walk through every category instead.');
+    seenListings.add(ORIGIN);
+    await enqueue(ORIGIN + '/', 'listing', true, { discover: true });
+  }
+}
+
 // ---------------- main loop ----------------
 async function run() {
   if (running) return;
   running = true;
   consecutiveFails = 0;
+  if (queue[0]) queue[0]._t0 = Date.now();
+  try {
+    chrome.power.requestKeepAwake('system'); // stop the computer from going to sleep while scraping
+  } catch (e) {}
   if (!totalThisRun) totalThisRun = queue.length;
   refreshStats();
   log('Started.');
@@ -272,30 +398,34 @@ async function run() {
     settings = await EGStore.getSettings();
     const item = queue[0];
     try {
-      if (item.kind === 'listing') {
+      if (item.kind === 'store') {
+        log('Whole store: reading the full product list…');
+        await discoverStore();
+      } else if (item.kind === 'listing') {
         status(`Reading category: ${item.url}`);
         log(`Category: ${item.url}`);
-        const links = await collectListing(item.url);
+        const links = await collectListing(item.url, item.discover);
         let added = 0;
         for (const l of links) if (await enqueue(l.url, 'product')) added++;
         log(`  → ${links.length} products found, ${added} new added to the queue.`);
-        if (!links.length) throw new Error('no product links found on this page');
+        if (!links.length && !item.discover) throw new Error('no product links found on this page');
       } else {
         status(`Scraping product: ${item.url}`);
         const p = await scrapeProduct(item.url);
+        cache.set(p.id, p);
         const isNew = await EGStore.saveProduct(p);
         const missing = [p.price == null && 'price', !p.ean && 'EAN', !p.weightGrams && 'weight', !(p.images || []).length && 'images'].filter(Boolean);
         log(`${isNew ? 'Saved' : 'Updated'}: ${p.title}${missing.length ? `  (missing: ${missing.join(', ')})` : ''}`);
       }
       consecutiveFails = 0;
-      queue.shift();
+      queueRemove(item);
       doneThisRun++;
     } catch (e) {
       consecutiveFails++;
-      queue.shift();
+      queueRemove(item);
       item.tries++;
       if (item.tries < 3) {
-        queue.push(item);
+        queuePush(item);
         log(`Problem (${e.message}) — will try again later: ${item.url}`);
       } else {
         failed.push({ url: item.url, kind: item.kind, error: e.message });
@@ -308,10 +438,15 @@ async function run() {
         log('Auto-paused after 6 failures in a row.');
       }
     }
+    if (item.kind === 'product') {
+      recentDurations.push((Date.now() - (item._t0 || Date.now())) / 1000);
+      if (recentDurations.length > 30) recentDurations.shift();
+    }
     await persist();
     refreshStats();
     renderTableSoon();
     if (running && queue.length) await sleep(settings.delayMs + Math.random() * 600);
+    if (queue[0]) queue[0]._t0 = Date.now();
   }
   if (running) {
     status(`Finished. ${doneThisRun} pages done${failed.length ? `, ${failed.length} failed (press "Retry failed")` : ''}. You can export now.`);
@@ -319,6 +454,10 @@ async function run() {
     finishedRun = true; // keep the numbers on screen until new links are added
   }
   running = false;
+  try {
+    chrome.power.releaseKeepAwake();
+  } catch (e) {}
+  await persist(true);
   renderTable();
   if (workerTabId !== null) {
     chrome.tabs.remove(workerTabId).catch(() => {});
@@ -330,13 +469,17 @@ async function run() {
 // ---------------- products table ----------------
 let renderTimer = null;
 function renderTableSoon() {
-  clearTimeout(renderTimer);
-  renderTimer = setTimeout(renderTable, 400);
+  if (renderTimer) return; // at most one redraw every ~1.5 s, even with huge lists
+  renderTimer = setTimeout(() => {
+    renderTimer = null;
+    renderTable();
+  }, running ? 1500 : 300);
 }
+const allProducts = () => Array.from(cache.values());
 async function renderTable() {
   renderPreview();
   const q = $('search').value.trim().toLowerCase();
-  let list = (await EGStore.allProducts()).reverse();
+  let list = allProducts().reverse();
   const total = list.length;
   if (q) list = list.filter((p) => [p.title, p.brand, p.ean, p.id, p.category].join(' ').toLowerCase().includes(q));
   const shown = list.slice(0, 300);
@@ -371,6 +514,7 @@ async function renderTable() {
     del.textContent = 'Remove';
     del.onclick = async () => {
       await EGStore.remove(p.id);
+      cache.delete(p.id);
       renderTable();
       refreshStats();
     };
@@ -388,7 +532,7 @@ function colLetter(i) {
 }
 let lastPreviewCount = 0;
 async function renderPreview() {
-  const products = await EGStore.allProducts();
+  const products = allProducts();
   const H = EGExport.HEADERS;
   const rows = EGExport.buildRows(products, settings);
   const removed = products.length - rows.length;
@@ -480,8 +624,14 @@ async function saveSettings() {
 // ---------------- wire up ----------------
 async function init() {
   settings = await EGStore.getSettings();
-  const st = await S.get(['queue', 'failed', 'dupSkipped']);
-  queue = st.queue || [];
+  const st = await S.get(['queue', 'failed', 'dupSkipped', 'seenListings']);
+  (await EGStore.allProducts()).forEach((p) => cache.set(p.id, p));
+  (st.queue || []).forEach((q) => queuePush(q));
+  seenListings = new Set(st.seenListings || []);
+  try {
+    const me = await chrome.tabs.getCurrent();
+    if (me) chrome.tabs.update(me.id, { autoDiscardable: false }); // Chrome must not put this tab to sleep
+  } catch (e) {}
   failed = st.failed || [];
   dupSkipped = st.dupSkipped || 0;
   showSettings();
@@ -493,6 +643,11 @@ async function init() {
     $('urls').value = '';
   };
   $('start').onclick = () => run();
+  $('wholeStore').onclick = async () => {
+    if (!confirm('Scrape EVERY product on elgiganten.se?\n\nThis can take a day or more. Keep this tab open and the computer on. You can pause any time and continue later.')) return;
+    await addUrls(STORE_TOKEN);
+    run();
+  };
   $('pause').onclick = () => {
     running = false;
     status('Pausing after the current page…');
@@ -500,7 +655,7 @@ async function init() {
   };
   $('retry').onclick = async () => {
     const n = failed.length;
-    failed.forEach((f) => queue.push({ url: f.url, kind: f.kind, tries: 0 }));
+    failed.forEach((f) => queuePush({ url: f.url, kind: f.kind, tries: 0 }));
     totalThisRun += n;
     failed = [];
     await persist();
@@ -510,29 +665,36 @@ async function init() {
   $('clearQueue').onclick = async () => {
     if (!confirm(`Remove all ${queue.length} waiting pages from the queue? (Saved products are kept.)`)) return;
     queue = [];
+    queuedKeys.clear();
+    seenListings.clear();
     dupSkipped = 0;
     totalThisRun = doneThisRun = 0;
-    await persist();
+    await persist(true);
     refreshStats();
   };
   $('clearAll').onclick = async () => {
     const n = await EGStore.count();
     if (!confirm(`Delete all ${n} saved products? Export first if you need them. This cannot be undone.`)) return;
     await EGStore.clearProducts();
+    cache.clear();
     log(`Deleted ${n} saved products.`);
     renderTable();
     refreshStats();
   };
   $('xlsx').onclick = async () => {
-    const products = await EGStore.allProducts();
+    const products = allProducts();
     if (!products.length) return alert('No products saved yet.');
     download(EGExport.toXlsxBlob(products, settings), `Elgiganten_produkter_${EGExport.stamp()}.xlsx`);
     log(`Exported ${EGExport.dedupe(products).length} products to Excel.`);
   };
   $('csv').onclick = async () => {
-    const products = await EGStore.allProducts();
+    const products = allProducts();
     if (!products.length) return alert('No products saved yet.');
-    download(EGExport.toCsvBlob(products, settings), `Elgiganten_produkter_${EGExport.stamp()}.csv`);
+    // Shopify only accepts CSV files up to 15 MB, so big exports are split into parts.
+    const parts = EGExport.toCsvBlobs(products, settings);
+    const st = EGExport.stamp();
+    parts.forEach((b, i) => setTimeout(() => download(b, `Elgiganten_produkter_${st}${parts.length > 1 ? `_del${i + 1}av${parts.length}` : ''}.csv`), i * 800));
+    if (parts.length > 1) log(`CSV split into ${parts.length} files (Shopify's limit is 15 MB per file). Import them one after another.`);
     log(`Exported ${EGExport.dedupe(products).length} products to CSV.`);
   };
   $('search').addEventListener('input', renderTableSoon);
@@ -548,7 +710,9 @@ async function init() {
   });
   // Products saved from the popup / auto-save
   chrome.storage.onChanged.addListener((changes) => {
-    if (Object.keys(changes).some((k) => k.startsWith('p:'))) {
+    const keys = Object.keys(changes).filter((k) => k.startsWith('p:'));
+    keys.forEach((k) => (changes[k].newValue ? cache.set(k.slice(2), changes[k].newValue) : cache.delete(k.slice(2))));
+    if (keys.length) {
       refreshStats();
       renderTableSoon();
     }
