@@ -16,6 +16,8 @@ let running = false;
 let doneThisRun = 0;
 let totalThisRun = 0;
 let consecutiveFails = 0;
+let finishedRun = false;
+let dupSkipped = 0; // links we did not add because the product was already saved or queued
 let settings = {};
 let workerTabId = null;
 // "Auto" mode learns: if opening tabs keeps adding nothing, stop doing it for
@@ -39,13 +41,14 @@ async function refreshStats() {
   $('sQueue').textContent = queue.length;
   $('sDone').textContent = doneThisRun;
   $('sFailed').textContent = failed.length;
+  $('sDup').textContent = dupSkipped;
   const pct = totalThisRun ? Math.min(100, (doneThisRun / totalThisRun) * 100) : 0;
   $('bar').style.width = pct + '%';
   $('start').disabled = running;
   $('pause').disabled = !running;
 }
 async function persist() {
-  await S.set({ queue, failed });
+  await S.set({ queue, failed, dupSkipped });
 }
 
 // ---------------- queue management ----------------
@@ -80,9 +83,15 @@ async function addUrls(text) {
 async function enqueue(url, kind, front) {
   if (kind === 'product') {
     const id = EG.articleId(url);
-    if (queue.some((q) => q.kind === 'product' && EG.articleId(q.url) === id)) return false;
-    if (!settings.rescrape && (await EGStore.has(id))) return false;
+    if (queue.some((q) => q.kind === 'product' && EG.articleId(q.url) === id) || (!settings.rescrape && (await EGStore.has(id)))) {
+      dupSkipped++;
+      return false;
+    }
   } else if (queue.some((q) => q.url === url)) return false;
+  if (finishedRun) {
+    finishedRun = false;
+    totalThisRun = doneThisRun = 0;
+  }
   const item = { url, kind, tries: 0 };
   // Category links go first so we quickly learn how many products there are.
   if (front && kind === 'listing') queue.unshift(item);
@@ -307,10 +316,10 @@ async function run() {
   if (running) {
     status(`Finished. ${doneThisRun} pages done${failed.length ? `, ${failed.length} failed (press "Retry failed")` : ''}. You can export now.`);
     log('Queue finished.');
-    totalThisRun = 0;
-    doneThisRun = 0;
+    finishedRun = true; // keep the numbers on screen until new links are added
   }
   running = false;
+  renderTable();
   if (workerTabId !== null) {
     chrome.tabs.remove(workerTabId).catch(() => {});
     workerTabId = null;
@@ -325,6 +334,7 @@ function renderTableSoon() {
   renderTimer = setTimeout(renderTable, 400);
 }
 async function renderTable() {
+  renderPreview();
   const q = $('search').value.trim().toLowerCase();
   let list = (await EGStore.allProducts()).reverse();
   const total = list.length;
@@ -369,6 +379,71 @@ async function renderTable() {
   }
 }
 
+
+// ---------------- spreadsheet preview ----------------
+function colLetter(i) {
+  let s = '';
+  for (i++; i > 0; i = Math.floor((i - 1) / 26)) s = String.fromCharCode(65 + ((i - 1) % 26)) + s;
+  return s;
+}
+let lastPreviewCount = 0;
+async function renderPreview() {
+  const products = await EGStore.allProducts();
+  const H = EGExport.HEADERS;
+  const rows = EGExport.buildRows(products, settings);
+  const removed = products.length - rows.length;
+  $('pvInfo').textContent =
+    `${rows.length} product rows will be exported · ${removed} duplicate(s) with the same EAN removed · ` +
+    `${H.length} columns, same names and order as Phoenix_nya_produkter.xlsx`;
+  const hide = $('pvHideEmpty').checked;
+  const cols = H.map((h, i) => i).filter((i) => !hide || rows.some((r) => r[i] !== '' && r[i] != null));
+
+  const head = $('pvHead');
+  head.textContent = '';
+  const letters = document.createElement('tr');
+  letters.className = 'letters';
+  const names = document.createElement('tr');
+  names.className = 'names';
+  letters.appendChild(document.createElement('th'));
+  const corner = document.createElement('th');
+  corner.textContent = '1';
+  names.appendChild(corner);
+  for (const i of cols) {
+    const l = document.createElement('th');
+    l.textContent = colLetter(i);
+    letters.appendChild(l);
+    const n = document.createElement('th');
+    n.textContent = H[i];
+    n.title = H[i] || '(empty header, same as in the Phoenix file)';
+    names.appendChild(n);
+  }
+  head.append(letters, names);
+
+  const wrap = $('pvWrap');
+  const atBottom = wrap.scrollTop + wrap.clientHeight >= wrap.scrollHeight - 40;
+  const start = Math.max(0, rows.length - 300);
+  const body = $('pvBody');
+  body.textContent = '';
+  rows.slice(start).forEach((r, k) => {
+    const idx = start + k;
+    const tr = document.createElement('tr');
+    if (lastPreviewCount && idx >= lastPreviewCount) tr.className = 'new';
+    const num = document.createElement('td');
+    num.textContent = idx + 2; // Excel row number (row 1 = headers)
+    tr.appendChild(num);
+    for (const i of cols) {
+      const td = document.createElement('td');
+      const v = r[i];
+      td.textContent = v === true ? 'TRUE' : v === false ? 'FALSE' : v == null ? '' : String(v);
+      if (td.textContent) td.title = td.textContent;
+      tr.appendChild(td);
+    }
+    body.appendChild(tr);
+  });
+  lastPreviewCount = rows.length;
+  if (atBottom) wrap.scrollTop = wrap.scrollHeight;
+}
+
 // ---------------- export ----------------
 function download(blob, name) {
   const a = document.createElement('a');
@@ -405,11 +480,13 @@ async function saveSettings() {
 // ---------------- wire up ----------------
 async function init() {
   settings = await EGStore.getSettings();
-  const st = await S.get(['queue', 'failed']);
+  const st = await S.get(['queue', 'failed', 'dupSkipped']);
   queue = st.queue || [];
   failed = st.failed || [];
+  dupSkipped = st.dupSkipped || 0;
   showSettings();
-  FIELDS.forEach((f) => $(f).addEventListener('change', saveSettings));
+  FIELDS.forEach((f) => $(f).addEventListener('change', () => saveSettings().then(renderTableSoon)));
+  $('pvHideEmpty').addEventListener('change', renderPreview);
 
   $('add').onclick = async () => {
     await addUrls($('urls').value);
@@ -433,6 +510,7 @@ async function init() {
   $('clearQueue').onclick = async () => {
     if (!confirm(`Remove all ${queue.length} waiting pages from the queue? (Saved products are kept.)`)) return;
     queue = [];
+    dupSkipped = 0;
     totalThisRun = doneThisRun = 0;
     await persist();
     refreshStats();

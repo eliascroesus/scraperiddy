@@ -45,10 +45,19 @@ Everything else is left empty, as in the Phoenix file. The Excel file also has a
 second sheet, **Källdata**, with the product link, full category path, stock
 status and all image links, for checking.
 
+## Live preview
+
+The dashboard shows a **spreadsheet preview** that updates while it scrapes: the
+same 66 column names in the same order (with Excel column letters A, B, C …),
+exactly as the downloaded file will look. New rows flash green. Tick *Hide columns
+that are empty in every row* to see only the filled ones (the download always
+has all 66).
+
 ## Duplicates
 
 A product is stored by its Elgiganten article number, so it can never be saved
-twice. On export, a product with the same EAN as one already exported is also skipped.
+twice; links to products that are already saved or already waiting are skipped
+and counted under **duplicates skipped**. On export, a product with the same EAN as one already exported is also skipped.
 
 ## How it reads a page (why it's reliable)
 

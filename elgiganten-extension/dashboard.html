@@ -20,7 +20,7 @@
   button.primary { background: var(--green); color: #fff; }
   button.danger { background: #fdecea; color: #8a1c13; }
   button:disabled { opacity: .45; cursor: default; }
-  .stats { display: grid; grid-template-columns: repeat(4, 1fr); gap: 10px; margin-bottom: 10px; }
+  .stats { display: grid; grid-template-columns: repeat(5, 1fr); gap: 10px; margin-bottom: 10px; }
   .stat { background: var(--bg); border-radius: 8px; padding: 8px 10px; }
   .stat b { display: block; font-size: 22px; font-variant-numeric: tabular-nums; }
   .stat span { color: var(--muted); font-size: 12px; }
@@ -41,6 +41,16 @@
   .tablewrap { max-height: 520px; overflow: auto; }
   #search { padding: 7px 10px; border: 1px solid var(--line); border-radius: 8px; width: 260px; }
   a { color: var(--green); }
+  .sheet { max-height: 560px; overflow: auto; border: 1px solid var(--line); border-radius: 8px; }
+  .sheet table { font-size: 12px; border-collapse: separate; border-spacing: 0; width: max-content; }
+  .sheet th, .sheet td { border-right: 1px solid var(--line); border-bottom: 1px solid var(--line); padding: 4px 8px; max-width: 240px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .sheet thead tr.letters th { background: #eef0f2; color: var(--muted); text-align: center; font-weight: 500; top: 0; }
+  .sheet thead tr.names th { background: #fff; top: 25px; color: #1d1d1f; }
+  .sheet th:first-child, .sheet td:first-child { position: sticky; left: 0; background: #eef0f2; color: var(--muted); text-align: right; z-index: 1; }
+  .sheet thead th:first-child { z-index: 3; }
+  .sheet tr.new td { background: #e7f6ec; animation: flash 2s ease-out; }
+  @keyframes flash { from { background: #b9ebc9; } to { background: #e7f6ec; } }
+  .sheet td.empty { color: #c0c4c8; }
 </style>
 </head>
 <body>
@@ -63,6 +73,7 @@
       <div class="stat"><b id="sQueue">0</b><span>pages waiting</span></div>
       <div class="stat"><b id="sDone">0</b><span>done this run</span></div>
       <div class="stat"><b id="sFailed">0</b><span>failed</span></div>
+      <div class="stat"><b id="sDup">0</b><span>duplicates skipped</span></div>
     </div>
     <button class="primary" id="start">Start</button>
     <button id="pause" disabled>Pause</button>
@@ -96,6 +107,16 @@
     <div class="row"><label>Pause between pages (milliseconds)</label><input type="number" id="delayMs" step="100" min="300"></div>
     <div class="row"><label>Re-scrape products already saved (to update prices)</label><input type="checkbox" id="rescrape"></div>
     <div class="row"><label>Auto-save every product page I open</label><input type="checkbox" id="autoCapture"></div>
+  </section>
+
+  <section class="card wide">
+    <h2>Spreadsheet preview — exactly what the export will contain</h2>
+    <div class="row" style="justify-content:space-between">
+      <span class="hint" id="pvInfo"></span>
+      <label style="min-width:0"><input type="checkbox" id="pvHideEmpty"> Hide columns that are empty in every row</label>
+    </div>
+    <div class="sheet" id="pvWrap"><table><thead id="pvHead"></thead><tbody id="pvBody"></tbody></table></div>
+    <p class="hint">Updates live while scraping. Newest rows are at the bottom and highlighted green. Showing up to the last 300 rows; the download contains all of them.</p>
   </section>
 
   <section class="card wide">
