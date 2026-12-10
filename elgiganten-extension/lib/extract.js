@@ -29,9 +29,39 @@
     for (const v of vals) if (v !== undefined && v !== null && clean(v) !== '') return v;
     return null;
   };
+  // Text of an element with line breaks kept between paragraphs / list items,
+  // so "10 st" and "Munstycken" don't get glued into "10 stMunstycken".
+  const BLOCK = /^(P|DIV|LI|BR|H[1-6]|UL|OL|TR|SECTION|ARTICLE|TABLE|DT|DD)$/;
+  function blockText(el) {
+    let out = '';
+    const walk = (n) => {
+      if (n.nodeType === 3) out += n.nodeValue;
+      else if (n.nodeType === 1) {
+        if (/^(SCRIPT|STYLE|NOSCRIPT|BUTTON|SVG)$/i.test(n.tagName)) return;
+        const block = BLOCK.test(n.tagName.toUpperCase());
+        if (block) out += '\n';
+        if (n.tagName.toUpperCase() === 'LI') out += '- ';
+        n.childNodes.forEach(walk);
+        if (block) out += '\n';
+      }
+    };
+    walk(el);
+    return tidyLines(out);
+  }
+  const HEADING_LINE = /^(produktbeskrivning|beskrivning|om produkten|product description|description)\s*:?$/i;
+  // Clean every line, drop empty lines and a leading "Produktbeskrivning" heading.
+  function tidyLines(text) {
+    const lines = String(text || '')
+      .split(/\n+/)
+      .map((l) => clean(l))
+      .filter(Boolean);
+    while (lines.length && HEADING_LINE.test(lines[0])) lines.shift();
+    if (lines.length) lines[0] = lines[0].replace(/^produktbeskrivning\s*:?\s*(?=\S)/i, '');
+    return lines.join('\n');
+  }
   const stripHtml = (html) => {
     if (!html) return '';
-    return clean(
+    return tidyLines(
       String(html)
         .replace(/<\s*br\s*\/?>/gi, '\n')
         .replace(/<\/(p|li|div|h\d)>/gi, '\n')
@@ -260,6 +290,44 @@
     return out;
   }
 
+  // Keep only real product pictures, each picture once.
+  //  - Elgiganten serves the same picture from two servers (www.elgiganten.se/image/…
+  //    and next-media.elkjop.com/image/…): same picture, so keep one.
+  //  - Drop brand logos (/Brand/), menu icons (/resource/blob/) and tiny thumbnails.
+  //  - Product pictures have the article number in the path (/image/dv_web_…/222969/…);
+  //    if any do, keep only those (others belong to other products on the page).
+  function cleanImages(list, id) {
+    const parts = (u) => {
+      try {
+        return new URL(u).pathname.split('/').filter(Boolean);
+      } catch (e) {
+        return [];
+      }
+    };
+    // Same picture in another size or on the other server => same "<number>/<file name>"
+    const keyOf = (u) => parts(u).slice(-2).join('/').toLowerCase();
+    const isPicture = (u) => /\.(jpe?g|png|webp|avif)$/i.test(parts(u).slice(-1)[0] || '');
+    const bad = (u) =>
+      BAD_IMG.test(u) || /\/brand\/|\/resource\/|noclip|sustainab|hallbar|garanti|warranty|banner|campaign|kampanj/i.test(u);
+    const own = (u) => !!id && parts(u).slice(-2, -1)[0] === String(id);
+    const productLike = (u) => /\/image\/dv_web_/i.test(u);
+    const good = (list || []).filter((u) => u && isPicture(u) && !bad(u));
+    // 1) this product's own pictures; 2) otherwise pictures that look like Elgiganten
+    //    product photos; 3) otherwise nothing — no picture is better than a wrong one.
+    let pick = good.filter(own);
+    if (!pick.length) pick = good.filter(productLike);
+    if (!pick.length && !id) pick = good;
+    const seen = new Set();
+    return pick
+      .map((u) => u.replace(/\?.*$/, '')) // full-size version, not a small "?w=128" thumbnail
+      .filter((u) => {
+        const k = keyOf(u);
+        if (seen.has(k)) return false;
+        seen.add(k);
+        return true;
+      });
+  }
+
   // ---------- main ----------
   function extractProduct(doc, url) {
     url = url || (doc.location && doc.location.href) || '';
@@ -305,16 +373,28 @@
     // Price
     let offers = ld && ld.offers;
     if (Array.isArray(offers)) offers = offers[0];
-    let price = parseNumber(first(offers && (offers.price || offers.lowPrice), offers && offers.priceSpecification && offers.priceSpecification.price));
-    if (price === null) price = parseNumber(first(meta('meta[property="product:price:amount"]'), meta('meta[itemprop="price"]')));
+    // Nothing at Elgiganten costs under 5 kr: a smaller number is some other figure
+    // on the page (e.g. a monthly fee or a currency rate), not the price.
+    const sane = (n) => (n !== null && n >= 5 && n < 1000000 ? n : null);
+    let price = sane(parseNumber(first(offers && (offers.price || offers.lowPrice), offers && offers.priceSpecification && offers.priceSpecification.price)));
+    if (price === null) price = sane(parseNumber(first(meta('meta[property="product:price:amount"]'), meta('meta[itemprop="price"]'))));
     if (price === null) {
-      const p = findInFlight(flight, ['price', 'currentPrice', 'salesPrice', 'amount'], '\\d+(?:\\.\\d+)?')[0];
-      if (p) price = parseNumber(p);
+      // the price shown on the page, e.g. "1 990:-"
+      for (const el of doc.querySelectorAll('[data-testid*="price" i], [class*="price" i]')) {
+        const m = textOf(el).match(/(\d[\d\s\u00a0]*)(?:[,.](\d{2}))?\s*(?::-|kr|SEK|\.-)/i);
+        if (m && (price = sane(parseNumber(m[1].replace(/[\s\u00a0]/g, '') + (m[2] ? '.' + m[2] : ''))))) break;
+      }
     }
     if (price === null) {
-      const el = doc.querySelector('[data-testid*="price" i], [class*="price" i]');
-      const m = el && textOf(el).match(/(\d[\d\s]*)(?:[,.](\d{2}))?\s*(?::-|kr|SEK|\.-)/i);
-      if (m) price = parseNumber(m[1].replace(/\s/g, '') + (m[2] ? '.' + m[2] : ''));
+      // page data: take the price that appears most often
+      const counts = {};
+      findInFlight(flight, ['price', 'currentPrice', 'salesPrice', 'priceIncVat'], '\\d+(?:\\.\\d+)?')
+        .map(parseNumber)
+        .map(sane)
+        .filter((n) => n !== null)
+        .forEach((n) => (counts[n] = (counts[n] || 0) + 1));
+      const best = Object.keys(counts).sort((a, b) => counts[b] - counts[a])[0];
+      if (best) price = Number(best);
     }
     if (price !== null) sources.push('price');
 
@@ -375,22 +455,18 @@
     // Description (plain text)
     let description = stripHtml(first(ld && ld.description, meta('meta[name="description"]'), meta('meta[property="og:description"]')));
     const descEl = doc.querySelector('[data-testid*="description" i], [class*="product-description" i], [class*="productDescription" i], #description');
-    const domDesc = descEl ? textOf(descEl) : '';
+    const domDesc = descEl ? blockText(descEl) : '';
     if (domDesc.length > description.length + 40 && domDesc.length < 6000) description = domDesc;
 
     // Images
     let images = ldImages(ld && ld.image).map((u) => absUrl(u, url));
     const og = meta('meta[property="og:image"]');
     if (og) images.push(absUrl(og, url));
-    if (images.length < 5) images = images.concat(domImages(doc, url, title));
-    const seen = new Set();
-    images = images.filter((u) => {
-      if (!u || BAD_IMG.test(u)) return false;
-      const k = imageKey(u);
-      if (seen.has(k)) return false;
-      seen.add(k);
-      return true;
-    });
+    images = images.concat(domImages(doc, url, title));
+    const src = doc.documentElement ? doc.documentElement.innerHTML : '';
+    const re = new RegExp('https?:\\\\?/\\\\?/[a-z0-9.-]+\\\\?/image\\\\?/[A-Za-z0-9_]+\\\\?/' + id + '\\\\?/[^"\'\\s\\\\?)<>]+', 'gi');
+    for (const m of src.match(re) || []) images.push(m.replace(/\\\//g, '/'));
+    images = cleanImages(images, id);
 
     return {
       id: String(id),
@@ -476,6 +552,8 @@
     collectListingLive,
     articleId,
     canonicalProductUrl,
+    cleanImages,
+    tidyLines,
     validEan,
   };
 })();

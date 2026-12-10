@@ -120,7 +120,15 @@
     return out;
   }
 
+  // Products saved by an older version get the same picture / description clean-up.
+  function tidy(p) {
+    const EG = globalThis.EG;
+    if (!EG || !EG.cleanImages) return p;
+    return Object.assign({}, p, { images: EG.cleanImages(p.images, p.id), description: EG.tidyLines(p.description) });
+  }
+
   function buildRows(products, settings) {
+    products = products.map(tidy);
     settings = Object.assign({}, DEFAULT_SETTINGS, settings || {});
     const usedHandles = new Map();
     const rows = [];
@@ -247,6 +255,7 @@
   // Returns [{handle, rows:[...]}] — one group per product (main row + one row per extra picture).
   function buildShopifyGroups(products, settings) {
     settings = Object.assign({}, DEFAULT_SETTINGS, settings || {});
+    products = products.map(tidy);
     const phoenix = buildRows(products, settings); // same products, same handles, same prices
     const H = HEADERS;
     const col = (row, name) => row[H.indexOf(name)];
