@@ -1,0 +1,123 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Elgiganten Scraper – Dashboard</title>
+<link rel="icon" href="icons/icon48.png">
+<style>
+  :root { --green: #0b7a3b; --bg: #f5f6f7; --card: #fff; --line: #e3e5e8; --muted: #6b7280; }
+  * { box-sizing: border-box; }
+  body { margin: 0; font: 14px/1.45 system-ui, sans-serif; background: var(--bg); color: #1d1d1f; }
+  header { background: var(--green); color: #fff; padding: 14px 24px; display: flex; align-items: baseline; gap: 16px; }
+  header h1 { font-size: 18px; margin: 0; }
+  header .sub { opacity: .85; }
+  main { max-width: 1200px; margin: 0 auto; padding: 20px 24px 60px; display: grid; grid-template-columns: 1fr 1fr; gap: 16px; }
+  .card { background: var(--card); border: 1px solid var(--line); border-radius: 12px; padding: 16px 18px; }
+  .card h2 { font-size: 15px; margin: 0 0 10px; }
+  .wide { grid-column: 1 / -1; }
+  textarea { width: 100%; min-height: 90px; font: 13px ui-monospace, monospace; padding: 8px; border: 1px solid var(--line); border-radius: 8px; }
+  button { padding: 9px 14px; border: 0; border-radius: 8px; font: inherit; font-weight: 600; cursor: pointer; background: #e9ecef; margin: 6px 6px 0 0; }
+  button.primary { background: var(--green); color: #fff; }
+  button.danger { background: #fdecea; color: #8a1c13; }
+  button:disabled { opacity: .45; cursor: default; }
+  .stats { display: grid; grid-template-columns: repeat(4, 1fr); gap: 10px; margin-bottom: 10px; }
+  .stat { background: var(--bg); border-radius: 8px; padding: 8px 10px; }
+  .stat b { display: block; font-size: 22px; font-variant-numeric: tabular-nums; }
+  .stat span { color: var(--muted); font-size: 12px; }
+  #status { padding: 8px 10px; border-radius: 8px; background: #eef6f1; margin-top: 8px; }
+  #status.warn { background: #fff4e5; color: #7a4b00; }
+  .bar { height: 6px; background: var(--line); border-radius: 3px; overflow: hidden; margin-top: 8px; }
+  .bar > div { height: 100%; background: var(--green); width: 0; transition: width .3s; }
+  #log { height: 220px; overflow: auto; font: 12px ui-monospace, monospace; background: #111; color: #cfd; border-radius: 8px; padding: 8px; white-space: pre-wrap; }
+  .row { display: flex; gap: 10px; align-items: center; margin: 6px 0; flex-wrap: wrap; }
+  .row label { min-width: 230px; }
+  .row input[type=number], .row input[type=text], .row select { padding: 6px 8px; border: 1px solid var(--line); border-radius: 6px; font: inherit; width: 130px; }
+  .hint { color: var(--muted); font-size: 12px; }
+  table { width: 100%; border-collapse: collapse; font-size: 13px; }
+  th, td { text-align: left; padding: 6px 8px; border-bottom: 1px solid var(--line); vertical-align: middle; }
+  th { color: var(--muted); font-weight: 600; position: sticky; top: 0; background: #fff; }
+  td img { width: 40px; height: 40px; object-fit: contain; }
+  td.miss { color: #b45309; }
+  .tablewrap { max-height: 520px; overflow: auto; }
+  #search { padding: 7px 10px; border: 1px solid var(--line); border-radius: 8px; width: 260px; }
+  a { color: var(--green); }
+</style>
+</head>
+<body>
+<header>
+  <h1>Elgiganten Product Scraper</h1>
+  <span class="sub">Keep this tab open while it works — it opens product pages in a background tab.</span>
+</header>
+<main>
+  <section class="card">
+    <h2>1 · Add pages to scrape</h2>
+    <textarea id="urls" placeholder="Paste Elgiganten links here, one per line.&#10;Category / search links → every product in them is collected.&#10;Product links → just that product."></textarea>
+    <button class="primary" id="add">Add to queue</button>
+    <span class="hint">Tip: on any Elgiganten page you can also click the extension icon.</span>
+  </section>
+
+  <section class="card">
+    <h2>2 · Run</h2>
+    <div class="stats">
+      <div class="stat"><b id="sSaved">0</b><span>products saved</span></div>
+      <div class="stat"><b id="sQueue">0</b><span>pages waiting</span></div>
+      <div class="stat"><b id="sDone">0</b><span>done this run</span></div>
+      <div class="stat"><b id="sFailed">0</b><span>failed</span></div>
+    </div>
+    <button class="primary" id="start">Start</button>
+    <button id="pause" disabled>Pause</button>
+    <button id="retry">Retry failed</button>
+    <button class="danger" id="clearQueue">Empty queue</button>
+    <div class="bar"><div id="bar"></div></div>
+    <div id="status">Idle.</div>
+  </section>
+
+  <section class="card">
+    <h2>3 · Export</h2>
+    <p class="hint" style="margin-top:0">Same 66 columns, same order and same filling rules as the Phoenix file. Duplicates (same article number or same EAN) are removed automatically.</p>
+    <button class="primary" id="xlsx">Download Excel (.xlsx)</button>
+    <button id="csv">Download CSV for Shopify</button>
+    <br>
+    <button class="danger" id="clearAll">Delete all saved products…</button>
+  </section>
+
+  <section class="card">
+    <h2>Settings</h2>
+    <div class="row"><label>Price markup (Variant price = Elgiganten price ×)</label><input type="number" id="markup" step="0.05" min="0"></div>
+    <div class="row"><label>Round selling price up to end in 9</label><input type="checkbox" id="roundTo9"></div>
+    <div class="row"><label>SKU prefix (optional, e.g. EG-)</label><input type="text" id="skuPrefix"></div>
+    <div class="row"><label>Also fill "Body (HTML)" with description + specs</label><input type="checkbox" id="bodyHtml"></div>
+    <div class="row"><label>Scraping method</label>
+      <select id="mode">
+        <option value="auto">Auto (recommended)</option>
+        <option value="fast">Fast only (no tabs)</option>
+        <option value="thorough">Thorough only (opens every page)</option>
+      </select></div>
+    <div class="row"><label>Pause between pages (milliseconds)</label><input type="number" id="delayMs" step="100" min="300"></div>
+    <div class="row"><label>Re-scrape products already saved (to update prices)</label><input type="checkbox" id="rescrape"></div>
+    <div class="row"><label>Auto-save every product page I open</label><input type="checkbox" id="autoCapture"></div>
+  </section>
+
+  <section class="card wide">
+    <h2>Saved products <span class="hint" id="shown"></span></h2>
+    <input id="search" placeholder="Search title, brand, EAN, article no…">
+    <div class="tablewrap">
+      <table>
+        <thead><tr><th></th><th>Title</th><th>Brand</th><th>Category</th><th>Price</th><th>EAN</th><th>Weight</th><th>Images</th><th>Art.no</th><th></th></tr></thead>
+        <tbody id="rows"></tbody>
+      </table>
+    </div>
+  </section>
+
+  <section class="card wide">
+    <h2>Activity log</h2>
+    <div id="log"></div>
+  </section>
+</main>
+<script src="lib/xlsx.full.min.js"></script>
+<script src="lib/extract.js"></script>
+<script src="lib/export.js"></script>
+<script src="lib/store.js"></script>
+<script src="dashboard.js"></script>
+</body>
+</html>

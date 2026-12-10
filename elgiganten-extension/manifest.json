@@ -1,0 +1,21 @@
+{
+  "manifest_version": 3,
+  "name": "Elgiganten Product Scraper",
+  "version": "1.0.0",
+  "description": "Collects products from elgiganten.se and exports them as a Shopify import sheet (same layout as the Phoenix file).",
+  "permissions": ["storage", "unlimitedStorage", "tabs", "scripting"],
+  "host_permissions": ["https://www.elgiganten.se/*", "https://elgiganten.se/*"],
+  "action": {
+    "default_popup": "popup.html",
+    "default_title": "Elgiganten Product Scraper",
+    "default_icon": { "16": "icons/icon16.png", "48": "icons/icon48.png", "128": "icons/icon128.png" }
+  },
+  "icons": { "16": "icons/icon16.png", "48": "icons/icon48.png", "128": "icons/icon128.png" },
+  "content_scripts": [
+    {
+      "matches": ["https://www.elgiganten.se/*", "https://elgiganten.se/*"],
+      "js": ["lib/extract.js", "lib/export.js", "lib/store.js", "content.js"],
+      "run_at": "document_idle"
+    }
+  ]
+}

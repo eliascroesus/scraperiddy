@@ -1,0 +1,61 @@
+# Elgiganten Product Scraper (Chrome extension)
+
+Collects products from **elgiganten.se** and exports them as a Shopify import
+sheet with **exactly the same 66 columns** as `Phoenix_nya_produkter.xlsx`.
+
+## Install (one time, ~1 minute)
+
+1. Download this folder (`elgiganten-extension`) to your computer and unzip it if needed.
+2. In Chrome, go to `chrome://extensions`.
+3. Turn on **Developer mode** (switch in the top-right corner).
+4. Click **Load unpacked** and choose the `elgiganten-extension` folder.
+5. Click the puzzle-piece icon in Chrome's toolbar and pin **Elgiganten Product Scraper**.
+
+## Use
+
+- **A whole category:** open the category on elgiganten.se (e.g. *Spelkonsoler*),
+  click the extension icon → **Scrape every product in this category**. The
+  dashboard opens and works through every product by itself. Keep the dashboard tab open.
+- **Many categories at once:** open the dashboard and paste the links, one per line → **Add to queue** → **Start**.
+- **One product:** open the product page → extension icon → **Save this product**.
+- **While browsing:** tick **Auto-save every product page I open**.
+- **Export:** dashboard → **Download Excel** (or **CSV for Shopify**).
+
+You can close Chrome at any time; saved products and the waiting queue are kept.
+Press **Start** again to continue where it stopped.
+
+## What goes in each column
+
+| Column | Filled with |
+|---|---|
+| Handle | brand + title, e.g. `sony-playstation-5-slim` |
+| Title | product name |
+| Vendor | brand in CAPITALS |
+| Tags | Elgiganten category (deepest breadcrumb) |
+| Beskrivningar | product description (plain text) |
+| Variant SKU | Elgiganten article number (optional prefix in Settings) |
+| Variant Grams | weight in grams (package weight if shown, else product weight) |
+| Cost per item | Elgiganten's price |
+| Variant price | Elgiganten's price × markup (Settings, default 1.0) |
+| Variant Compare At Price / Requires Shipping | TRUE (same as the Phoenix file) |
+| Variant Barcode | EAN |
+| Image 1–5 | product image links |
+
+Everything else is left empty, as in the Phoenix file. The Excel file also has a
+second sheet, **Källdata**, with the product link, full category path, stock
+status and all image links, for checking.
+
+## Duplicates
+
+A product is stored by its Elgiganten article number, so it can never be saved
+twice. On export, a product with the same EAN as one already exported is also skipped.
+
+## How it reads a page (why it's reliable)
+
+It reads each product from four independent places — the page's hidden
+product data (schema.org), the site's own app data, the page's share tags and the
+visible page (heading, breadcrumbs, specification table, pictures) — and combines
+them. It first downloads pages quickly in the background; if something important
+is missing it opens the page in a real background tab, opens the
+"Specifikationer" panel and reads it there. Failed pages are retried 3 times, and
+the run pauses itself if Elgiganten starts blocking.
